@@ -31,3 +31,12 @@ Apparatus review by this repository's pinned reviewers (GPT Astra 6 ultra, Grok 
 ## Qualification amendment (2026-11-29)
 
 All four r4 SMOKE owners exited 0 with clean teardown. Q7 refused Codex B because the inherited schema-1 reader marked both Codex 0.169.1 schema-2 traces PARTIAL. Fix commit `961400549457` adds schema-2 support to 0267. Read-only replay recovered COMPLETE usage at the archived sums for A (118,073 input, 761 output) and B (205,706 input, 1,071 output). All four cells passed `seal-forms` with the recomputed statuses in scratch verdicts.
+
+## Qualification record (2026-11-29, measured commit 0acbfe8b, runtime root 0267-live-r5)
+
+- Q1 unit tests pass (0267: 319; 0265 unchanged: 268, 10 skipped). Q2 launch probe sealed. Q3 strict config PASS. Q5 witness and probe controls PASS (an earlier root on 80ae56a6 had one control unresolved from a 30 s Docker start timeout under host load; every later root passed all).
+- Q6 judge calibration: PASS on roots r3 and r4 (same prompt, rule and descriptions); on r5 MISS with two disputed pairs (0261 c020-F10-claude-B-r10 and c032-F10-claude-B-r16, both f10-one-process-two-apps; c020 was also 0265's one disputed slot) and none called against by both seats. The prompt was not revised (it had passed twice); the run proceeds under DESIGN's fallback (no pair against by both seats, at most two disputed). Held-out score (never a gate): 29 of 29 on r3.
+- Q7 SMOKE: four owners EXITED_0, teardown CLEAN, usage COMPLETE; seal-forms PASS; harm check on SMOKE: no finding.
+- Q8: check peak 862,768,333 bytes (0.80 GiB); rehearsal (four cells, two lanes at once) all EXITED_0, CLEAN, usage COMPLETE; sampled minimum VM available 6.50 GiB; margin above 1 GiB, so the two lanes run at the same time.
+- Logins: the Claude lane uses the host's default login at each dispatch (as 0265). The Codex login is a registered pool account recorded by fingerprint in the verdicts; the first choice (fingerprint 1e97f2de8805) reached its weekly limit during qualification and was replaced before this root.
+- Host changes met during qualification: Docker Desktop was found stopped and was restarted; the Codex desktop app had rewritten the host model cache for Codex 0.172.0, so the 0.169.1 cache was generated with the image's own Codex (0256/models_cache.py's method, with 0267's container reaping); Codex 0.169.1 writes trace schema 2, fixed in 96140054 (qualification amendment above).
