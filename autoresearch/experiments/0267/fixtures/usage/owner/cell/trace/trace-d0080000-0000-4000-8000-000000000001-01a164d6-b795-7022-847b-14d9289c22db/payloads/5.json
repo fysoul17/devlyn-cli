@@ -1,0 +1,7 @@
+{
+  "model": "gpt-6.2-astra",
+  "stream": true,
+  "reasoning": {
+    "effort": "xhigh"
+  }
+}
