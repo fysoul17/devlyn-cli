@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 import uuid
 
@@ -140,24 +139,11 @@ def run(out, runtime):
         start = time.monotonic()
         with (record_dir / 'stdout').open('xb') as stdout, (record_dir / 'stderr').open('xb') as stderr:
             process = subprocess.Popen(['docker', 'start', '-a', cid], stdout=stdout, stderr=stderr)
-            watcher = None
-            try:
-                watcher = subprocess.Popen([sys.executable, str(HERE / 'cut_watch.py'), cid, plan['engine']],
-                                           cwd=out, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL)
-            except (OSError, subprocess.SubprocessError) as exc:
-                record['review_watcher_error'] = f'watcher unavailable ({type(exc).__name__})'
             try:
                 code = process.wait(timeout=plan['wall_seconds'])
                 status = 'EXITED_0' if code == 0 else 'EXITED_NONZERO'
             except subprocess.TimeoutExpired:
                 status = 'HANG_TIMEOUT'
-            finally:
-                if watcher is not None:
-                    try:
-                        watcher.stdin.close()  # EOF stops observation. Teardown never waits for the watcher.
-                    except OSError as exc:
-                        record['review_watcher_error'] = f'watcher close failed ({type(exc).__name__})'
     finally:
         try:  # the credential copy is removed whatever the teardown and the record's write do, an interrupt included
             record.update(owner_status=status, seconds=time.monotonic() - start)

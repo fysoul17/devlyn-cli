@@ -4,10 +4,6 @@ Prepared 2026-11-29 at the owner's authorization, before qualification or measur
 
 The 160 measured slots, order, endpoints, exact tests, intervals, timing sensitivity, complete/partial cost accounting, harm readiness and both extreme assignments are the registered 0265 rules. The Q readings below score the lead's predictions independently of the decision token. The historical qualification steps Q1–Q8 in the operator list are numbered independently. [0267 design](DESIGN.md) · [0265 registered decision and attempt rules](../0265/registration.md#decision-copied-unchanged-from-designmd) · [Frozen audit rule](audit-rule.md)
 
-## Q9 cut evidence, registered before dispatch
-
-A host watcher takes a bounded product snapshot at candidate sub-session starts in both arms and both engines. Q5 supplies the independently confirmed first review. Q9 binds its snapshot to the live transcript, checks the timing and native file postimages, and applies the frozen grading rules. A racing or contradictory cut is undetermined. Missing snapshots may use the verified transcript replay. The scoring thresholds and denominators below apply unchanged.
-
 ## Orchestrator's predictions
 
 The following is the complete lead file, SHA-256 `da92e483d81b5e6dadb67aa51ee238d87471b7988d27451baed3206696260551`.

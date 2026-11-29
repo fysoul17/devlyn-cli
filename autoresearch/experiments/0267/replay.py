@@ -1,4 +1,4 @@
-"""Q9. Grade the observed first-review cut, with verified Claude transcript replay for missing snapshots.
+"""Q9. Replay Claude file operations in stream order and grade the first-review cut after validating the final tree.
 
 Port of 0266 R0 for a live 0267 root. The original mirror and public controls are available, including ruff.
 Bash and file tool operations run only in the offline cell image with a fresh HOME. Never mounts a login.
@@ -17,7 +17,6 @@ import tempfile
 import uuid
 
 import check
-import cut_grade
 import locate
 import recheck
 import reviews
@@ -295,22 +294,9 @@ def run_cell(cell, task, runtime, starts, root, judge, witnesses, probes):
     line, cut = min((c['line'], key) for key, c in calls.items() if c['started'] and c['review'])
     if any(k != cut and c['review'] is not False and c['line'] <= line for k, c in calls.items()):
         raise Undetermined('unresolved launch before the first confirmed review')
-    source = calls[cut].get('source')
-    tree_record, missing = cut_grade.observed(cell, root, rows, line, cut, source)
-    if tree_record is None:
-        if source != 'Agent/Task':
-            raise Undetermined(f'{missing}; external review has no replayable child stream')
-        try:
-            tree_record = reconstruct(cell, runtime, cut, root, rows)
-        except Undetermined as exc:
-            raise Undetermined(f'{missing}; transcript fallback: {exc}') from exc
-        tree_record.update(evidence='verified transcript replay', snapshot_missing=missing)
-    else:
-        final_tree = check.packet.tree(cell / 'snapshot')
-        before = check.packet.tree(root / 'pre/snapshot')
-        tree_record.update(before_tree_sha256=hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(),
-                           changed_paths=sorted(p for p in before.keys() | final_tree.keys()
-                                                if before.get(p) != final_tree.get(p)))
+    if calls[cut].get('source') != 'Agent/Task':
+        raise Undetermined('external review CLI needs network and has no replayable child stream')
+    tree_record = reconstruct(cell, runtime, cut, root, rows)
     if not tree_record['changed_paths']:
         return dict(state='same tree', cut=cut, before=final, after=final, **tree_record)
     pre = root / 'pre'
