@@ -33,7 +33,7 @@ import urllib.error
 import uuid
 
 HERE = Path(__file__).resolve().parent
-LIVE = Path.home() / '.local/share/nx01/0267-live'
+LIVE = Path(os.environ.get('NX01_0267_ROOT', Path.home() / '.local/share/nx01/0267-live'))
 IMAGE = 'sha256:' + '0267' * 16
 GIB = 2**30
 CLAIM = 'The writer is safe in every case.'

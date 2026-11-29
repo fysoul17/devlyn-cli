@@ -181,4 +181,3 @@ def run(out, runtime):
     (record_dir / 'result.json').write_text(json.dumps(record, indent=2))
     (out / 'final.txt').write_text(base.final_message(lines(record_dir / 'stdout'), plan['engine']))
     return record
-
