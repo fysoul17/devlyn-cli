@@ -17,11 +17,20 @@ import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location('cell0233_0267', HERE.parent / '0233/cell.py')
-legacy = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(legacy)
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+legacy = load('cell0233_0267', HERE.parent / '0233/cell.py')
+codex_trace = load('codex_trace0267', HERE / 'codex_trace.py')
 base = legacy.base
 evidence = legacy.evidence
+evidence.traces.load = codex_trace.load
 # 0233's seat reader uses the same parent defaults as codex_toml.
 evidence.TASKS['routes']['codex']['owner'] = json.loads((HERE / 'codex-owner.json').read_text())
 lines, docker = legacy.lines, legacy.docker
@@ -52,6 +61,22 @@ def native_rollouts(out):
 
 
 evidence.native_rollouts = native_rollouts
+_inventory = evidence.inventory
+
+
+def identity_inventory(out, plan):
+    inventory = _inventory(out, plan)
+    rollouts = inventory['rollouts']
+    if rollouts.bundle_gaps:
+        raise codex_trace.UnreadableBundle('; '.join(rollouts.bundle_gaps))
+    conflicts = [reason for rollout in rollouts for thread, reason in rollout['seat_conflicts']
+                 if inventory['seated'][thread]['seat'] in ('owner', 'child')]
+    if conflicts:
+        raise codex_trace.SeatConflict('; '.join(conflicts))
+    return inventory
+
+
+evidence.inventory = identity_inventory
 
 
 def identity(out, plan):
@@ -59,15 +84,22 @@ def identity(out, plan):
     before it starts the owner, so in a Codex cell a traced session whose trace did not start at or after the owner's
     first trace was not launched by the owner: holding a model seat or running an inference there is a violation. A
     session the owner launches stays listed only, as 0233 lists it."""
-    result = legacy.identity(out, plan)
+    try:
+        result = legacy.identity(out, plan)
+    except codex_trace.UnreadableBundle as exc:
+        return dict(status='UNVERIFIED', owner='UNVERIFIED', gaps=[str(exc)], violations=[],
+                    owner_launched_sessions=None, codex_seats={})
+    except codex_trace.SeatConflict as exc:
+        return dict(status='MISMATCH', owner='UNVERIFIED', gaps=[], violations=[str(exc)],
+                    owner_launched_sessions=None, codex_seats={})
     if plan['engine'] != 'codex':
         return result
     started = {}
     for manifest in (out / 'cell/trace').glob('trace-*/manifest.json'):
         try:
-            record = json.loads(manifest.read_text())
-        except ValueError:
-            continue  # 0232's trace reader already records an unreadable manifest as a gap
+            record = codex_trace.manifest(manifest.parent)
+        except (OSError, ValueError):
+            continue  # the trace reader already records an unreadable manifest as a gap
         if isinstance(record, dict) and isinstance(record.get('started_at_unix_ms'), int):
             started[record.get('rollout_id')] = record['started_at_unix_ms']
     owner = min((started[thread] for thread, (seat, _, _) in result['codex_seats'].items()

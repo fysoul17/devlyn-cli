@@ -31,7 +31,7 @@ and task tree; [] passes, otherwise '<assertion>: <detail>'.
 Shapes read: run/stderr lines (`devlyn run` writes its status line, or `devlyn run: <code> <params>` when it refuses,
 bin/harness-run.js); Claude's system/init events in run/stdout (plugins [{name, path, source}], built-ins with path
 'builtin' as in every 0257 cell; mcp_servers); Codex's owner thread (run/stdout thread.started) and its first
-inference_started request payload under cell/trace (0257 codex_form; 0232 trace schema 1); Codex's model input (a
+inference_started request payload under cell/trace (rollout trace schemas 1 and 2); Codex's model input (a
 skills block listing `<plugin>:<skill>` entries and its skill roots, AGENTS.md blocks), as `codex debug prompt-input`
 0.164.0 rendered it (fixtures/cell/prompt-input-*.json). A missing or ambiguous shape is a violation, never an empty
 match; seal-forms says what it looked for and what it found.
@@ -101,6 +101,9 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+codex_trace = load('codex_trace')
 
 
 def lines(path):
@@ -234,11 +237,18 @@ def owner_thread(out):
 def first_owner_request(out):
     thread = owner_thread(out)
     starts = []
-    for trace in sorted((out / 'cell/trace').rglob('trace.jsonl')):
-        for event in lines(trace):
-            payload = event.get('payload') or {}
-            if event.get('thread_id') == thread and payload.get('type') == 'inference_started':
-                starts.append((event['seq'], trace.parent / payload['request_payload']['path']))
+    for trace in sorted((out / 'cell/trace').glob('trace-*')):
+        data = codex_trace.manifest(trace)
+        if data['rollout_id'] != thread:
+            continue
+        gaps = []
+        for event in codex_trace.events(trace, data, gaps):
+            if gaps:
+                raise ValueError(f'{trace.name}: {gaps[0]} before first owner inference')
+            p = event['payload']
+            if event.get('thread_id') == thread and p['type'] == 'inference_started':
+                starts.append((event['seq'], trace / p['request_payload']['path']))
+                break
     if not starts:
         raise ValueError('Codex owner inference request missing')
     return json.loads(min(starts)[1].read_text())

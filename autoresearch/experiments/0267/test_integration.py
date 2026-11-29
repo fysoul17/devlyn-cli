@@ -245,7 +245,7 @@ def owner_engine(record):
                 dict(type='inference_completed', inference_call_id='call-1',
                      response_payload=dict(path='payloads/response.json')),
                 dict(type='rollout_ended', status='completed')]
-        (trace / 'trace.jsonl').write_text(''.join(json.dumps(dict(seq=seq, thread_id=thread, payload=row)) + '\n'
+        (trace / 'trace.jsonl').write_text(''.join(json.dumps(dict(schema_version=1, seq=seq, thread_id=thread, payload=row)) + '\n'
                                                    for seq, row in enumerate(rows)))
         events = [dict(type='thread.started', thread_id=thread),
                   dict(type='item.completed', item=dict(type='agent_message', text='I will make the change.')),

@@ -132,12 +132,13 @@ def write_request(out, request, later=None):
     trace = out / 'cell/trace/trace-1-owner'
     shutil.rmtree(trace, ignore_errors=True)
     (trace / 'payloads').mkdir(parents=True)
-    rows = [{'seq': 0, 'thread_id': 'owner', 'payload': {'type': 'thread_started', 'thread_id': 'owner'}}]
+    (trace / 'manifest.json').write_text(json.dumps(dict(schema_version=1, rollout_id='owner', raw_event_log='trace.jsonl')))
+    rows = [{'schema_version': 1, 'seq': 0, 'thread_id': 'owner', 'payload': {'type': 'thread_started', 'thread_id': 'owner'}}]
     for seq, body in ((1, request), (7, later)):
         if body is None:
             continue
         (trace / f'payloads/{seq}.json').write_text(json.dumps(body))
-        rows.append({'seq': seq, 'thread_id': 'owner', 'payload': {
+        rows.append({'schema_version': 1, 'seq': seq, 'thread_id': 'owner', 'payload': {
             'type': 'inference_started', 'thread_id': 'owner', 'request_payload': {'path': f'payloads/{seq}.json'}}})
     (trace / 'trace.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows) + '{"torn')
 
