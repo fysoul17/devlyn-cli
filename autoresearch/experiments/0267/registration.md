@@ -6,7 +6,7 @@ The 160 measured slots, order, endpoints, exact tests, intervals, timing sensiti
 
 ## Q9 cut evidence, registered before dispatch
 
-A host watcher takes a bounded product snapshot at candidate sub-session starts in both arms and both engines. Q5 supplies the independently confirmed first review. Q9 binds its snapshot to the live transcript, checks the timing and native file postimages, and applies the frozen grading rules. A racing or contradictory cut is undetermined. Missing snapshots may use the verified transcript replay. The scoring thresholds and denominators below apply unchanged.
+A host watcher reads the cell bind twice at native sub-session starts in both arms and both engines. Q5 supplies the independently confirmed first review. An external CLI review is undetermined. An Agent/Task cut requires matching product bytes, directory topology and selection metadata, a quiet owner and child tool stream through the post-copy byte boundary, and no outstanding background Bash at launch. Q9 checks native file postimages and applies the frozen grading rules. A verified, quiet copy omitted for the remaining cell archive budget may use the verified transcript replay.
 
 ## Orchestrator's predictions
 

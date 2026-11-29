@@ -156,6 +156,7 @@ def test_q9_uses_final_grader_on_changed_cut(tmp_path, monkeypatch):
     checks = dict(product_check_pass=True, scope_violations=[], public=[dict(exit_code=0)], oracle=[])
     (cell / 'checks.json').write_text(json.dumps(checks))
     (cell / 'baseline.json').write_text('{}')
+    monkeypatch.setattr(replay.cut_grade, 'observed', lambda *args: (None, 'cell archive limit'))
     monkeypatch.setattr(replay, 'reconstruct', lambda *args: dict(changed_paths=['x'], before_tree_sha256='hash'))
     monkeypatch.setattr(replay.check, 'check', lambda *args: dict(checks, product_check_pass=False, scope_violations=['extra']))
     judge = SimpleNamespace(WITNESSES={'w': ('F10', 'pin')}, frozen=lambda stem: 'pinned-' + stem,
@@ -378,3 +379,33 @@ def test_scope_paths_and_descriptive_transitions_reach_decision():
     assert effect['fixes'] == ['D3/scope:old', 'F10/scope:old']
     assert effect['harms'] == ['D3/scope:new', 'F10/scope:new']
     assert effect['transitions'] == dict(probe={'F10': ['html_400', 'json_error_400']}, parseOptions={'D3': [False, True]})
+
+
+def test_replay_git_inspections_disable_configured_helpers(tmp_path):
+    from replay_shell import Shell
+
+    work = tmp_path / 'repo'
+    work.mkdir()
+    def git(*args):
+        subprocess.run(['git', *args], cwd=work, capture_output=True, check=True)
+    git('init', '-q')
+    (work / '.gitattributes').write_text('x diff=fixture\n')
+    (work / 'x').write_text('before\n')
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'base')
+    (work / 'x').write_text('after\n')
+    helper = tmp_path / 'helper'
+    helper.write_text('#!/bin/sh\ntouch helper-ran\n')
+    helper.chmod(0o755)
+    git('config', 'diff.external', str(helper))
+    git('config', 'diff.fixture.textconv', str(helper))
+    git('config', 'core.fsmonitor', str(helper))
+    shell = Shell(['bash', '-c', 'cd "$1" && exec bash --noprofile --norc', 'test', str(work)], str(work))
+    try:
+        script = tmp_path / 'inspect.sh'
+        for command in ('git status', 'git diff', 'git diff --stat', 'git show HEAD:x', 'git log --stat --oneline'):
+            script.write_text(command + '\n')
+            shell.run(script, 0, 5)
+        assert not (work / 'helper-ran').exists()
+    finally:
+        shell.close()

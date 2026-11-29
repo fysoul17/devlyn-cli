@@ -296,10 +296,10 @@ def run_cell(cell, task, runtime, starts, root, judge, witnesses, probes):
     if any(k != cut and c['review'] is not False and c['line'] <= line for k, c in calls.items()):
         raise Undetermined('unresolved launch before the first confirmed review')
     source = calls[cut].get('source')
-    tree_record, missing = cut_grade.observed(cell, root, rows, line, cut, source)
+    if source != 'Agent/Task':
+        raise Undetermined('external review has no observable child tool stream')
+    tree_record, missing = cut_grade.observed(cell, root, rows, line, cut)
     if tree_record is None:
-        if source != 'Agent/Task':
-            raise Undetermined(f'{missing}; external review has no replayable child stream')
         try:
             tree_record = reconstruct(cell, runtime, cut, root, rows)
         except Undetermined as exc:

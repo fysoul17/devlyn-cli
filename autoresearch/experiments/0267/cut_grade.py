@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import tarfile
 
@@ -23,28 +22,37 @@ def product_calls(rows, line, cut_id, end_line, end_ns):
     calls, results, _ = reviews.claude_tools(rows)
     finished = {e['task_id'] for n, e in rows if n < line and e.get('task_id') and e.get('type') == 'system'
                 and e.get('subtype') == 'task_notification' and e.get('status') in ('completed', 'failed', 'stopped')}
-    # Every non-inspection tool can change the product. Include child and parallel blocks, calls still
-    # outstanding at the trigger, and a delayed write timestamped inside the interval by the engine.
-    stamps = {n: e.get('timestamp') for n, e in rows}
-    for key, call in calls.items():
-        if key == cut_id or call['name'] in INSPECTIONS:
+    for n, e in rows:
+        if (n < line and e.get('type') == 'system' and e.get('task_type') == 'local_bash'
+                and e.get('is_backgrounded') and e.get('task_id') not in finished):
+            raise Undetermined(f'background Bash overlaps snapshot at line {n}')
+        if n < line or e.get('type') != 'assistant':
             continue
+        # Check the raw blocks: claude_tools deduplicates call IDs for the census.
+        for b in e['message']['content']:
+            if b.get('type') != 'tool_use' or n == line and b['id'] == cut_id:
+                continue
+            if n <= end_line or (e.get('timestamp') and datetime.datetime.fromisoformat(
+                    e['timestamp']).timestamp() * 1e9 <= end_ns):
+                raise Undetermined(f'tool use inside snapshot interval at line {n}')
+    for key, call in calls.items():
         n = call['line']
+        if n >= line or call['name'] in INSPECTIONS:
+            continue
         result = results.get(key)
-        if n < line:
-            if not result or result[2] >= line:
-                raise Undetermined(f'outstanding tool overlaps snapshot at line {n}')
-            detail = result[1] if isinstance(result[1], dict) else {}
-            background = detail.get('backgroundTaskId') or detail.get('taskId')
-            asynchronous = (call['input'].get('run_in_background') or background or detail.get('status') == 'async_launched'
-                            or call['name'] == 'Bash' and (any(detail.get(k) for k in (
-                                'interrupted', 'timedOutAfterMs', 'backgroundedByAssistant', 'backgroundedByUser'))
-                                or re.search(r'moved to (?:the )?background', str(result[0].get('content', '')), re.I)))
-            if asynchronous and background not in finished:
-                raise Undetermined(f'background tool overlaps snapshot at line {n}')
-        elif n <= end_line or (stamps[n] and datetime.datetime.fromisoformat(stamps[n]).timestamp() * 1e9 <= end_ns):
-            raise Undetermined(f'product-changing tool inside snapshot interval at line {n}')
-    # A completed trigger inside the copy interval can hide work in the just-launched CLI or native child.
+        if not result or result[2] >= line:
+            raise Undetermined(f'outstanding tool overlaps snapshot at line {n}')
+        detail = result[1] if isinstance(result[1], dict) else {}
+        background = detail.get('backgroundTaskId') or detail.get('taskId')
+        asynchronous = (call['input'].get('run_in_background') or background or detail.get('status') == 'async_launched'
+                        or call['name'] == 'Bash' and (any(detail.get(k) for k in (
+                            'interrupted', 'timedOutAfterMs', 'backgroundedByAssistant', 'backgroundedByUser'))
+                            or re.search(r'(?<![&>])&(?![&>])', call['input']['command'])
+                            or re.search(r'(?:moved to (?:the )?|running in (?:the )?)background',
+                                         str(result[0].get('content', '')), re.I)))
+        if asynchronous and background not in finished:
+            raise Undetermined(f'background tool overlaps snapshot at line {n}')
+    # A completed trigger inside the copy interval can hide work in the just-launched child.
     trigger_result = results.get(cut_id)
     if trigger_result and trigger_result[2] <= end_line:
         raise Undetermined('review returned before the snapshot ended')
@@ -168,11 +176,8 @@ def archive_product(cell, root, data, calls, results, line, timing):
     pre.mkdir(parents=True)
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
         manifest = json.load(tar.extractfile('manifest.json'))
-        # A bind mount may use host timestamps and /tmp uses the guest clock. The guest timestamp was
-        # sampled before host end. Use the earlier possible trigger in either clock domain.
-        earliest = timing['trigger']['seen_ns'] + min(0, manifest['clock_ns'] - timing['end_ns'])
-        if manifest['latest_change_ns'] >= earliest:
-            raise Undetermined('product or directory changed within snapshot timing uncertainty')
+        if manifest['latest_change_ns'] >= timing['trigger']['seen_ns']:
+            raise Undetermined('product or selection changed within snapshot interval')
         trees = manifest['trees']
         for entries in trees.values():
             for name, value in entries.items():
@@ -240,34 +245,25 @@ def archive_product(cell, root, data, calls, results, line, timing):
         return choice
 
 
-def observed(cell, root, rows, line, cut, source):
-    """None + reason permits the repair-1 fallback. Contradictory evidence always raises."""
+def observed(cell, root, rows, line, cut):
     folder = cell / 'review-cuts'
     calls, _, _ = reviews.claude_tools(rows)
-    ids = [k for k, c in calls.items() if c['line'] == line and (
-        k == cut or cut.startswith('session:') and c['name'] == 'Bash' and reviews.shell_launch(c['input']['command'])[0])]
-    if len(ids) != 1:
-        raise Undetermined('review start lacks a unique transcript trigger')
-    key = ids[0]
+    trigger = calls.get(cut)
+    if not trigger or trigger['line'] != line or trigger['name'] not in ('Agent', 'Task') or trigger['parent']:
+        raise Undetermined('review start lacks an owner Agent/Task trigger')
     for path in sorted(folder.glob('*.json')):
         if not path.stem.isdigit():
             continue
         rec = json.loads(path.read_text())
-        if rec['source'] != 'stdout' or rec['trigger']['line'] != line or rec['id'] != key:
+        if rec['source'] != 'stdout' or rec['trigger']['line'] != line or rec['id'] != cut:
             continue
-        if 'end_ns' in rec:
-            calls, results = boundary(cell, rows, rec, line, key)
-        if rec.get('raced'):
-            raise Undetermined('product changed during snapshot copy')
+        if rec.get('host_passes') != 2 or 'end_ns' not in rec or rec.get('raced'):
+            raise Undetermined(rec.get('missing') or 'verified host copy unavailable')
+        calls, results = boundary(cell, rows, rec, line, cut)
+        if rec.get('missing') == 'cell archive limit':
+            return None, rec['missing']  # The verified copy finished and its transcript fence is quiet.
         if rec.get('missing'):
-            return None, rec['missing']
-        if 'end_ns' not in rec:
-            raise Undetermined('snapshot timing missing')
-        if source != 'Agent/Task':
-            command = calls[key]['input']['command']
-            words = shlex.shlex(command, posix=True, punctuation_chars='<>')
-            if not reviews.shell_launch(command)[1] or any(set(w) <= {'<', '>'} for w in words):
-                raise Undetermined('compound or redirected shell launch has no exact review boundary')
+            raise Undetermined(rec['missing'])
         archive = path.with_suffix('.tar.gz')
         if archive.stat().st_size > 4 << 20:
             raise Undetermined('oversize snapshot archive')
@@ -281,5 +277,5 @@ def observed(cell, root, rows, line, cut, source):
     for path, field in [(folder / 'error.json', 'missing'), (folder / 'limit.json', 'reason'),
                         (cell / 'run/result.json', 'review_watcher_error')]:
         if path.is_file() and (why := json.loads(path.read_text()).get(field)):
-            return None, why
-    return None, 'no snapshot for first confirmed review'
+            raise Undetermined(why)
+    raise Undetermined('no completed host copy for first confirmed review')
