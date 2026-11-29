@@ -276,7 +276,7 @@ def test_codex_hold_preserves_assessment(tmp_path, codex_usage, reason):
     slot = row('c021-')
     d = lane(tmp_path, 'claude', [slot])
     verdict = d.output / f'verdict-{slot[0]}.json'
-    verdict.write_text(json.dumps(dict(status='STOP', reason=reason)))
+    verdict.write_text(json.dumps(dict(status='STOP', reason=reason, config='claude')))
     if reason == 'model identity mismatch':
         d.latch(slot[0], reason)
         d.clear_latch(HERE / 'amendment-1.md')
@@ -292,8 +292,8 @@ def test_codex_hold_preserves_assessment(tmp_path, codex_usage, reason):
     d.lock.close()
 
 
-@pytest.mark.parametrize('next_stop', [ACCOUNT, MEMORY, dict(status='STOP', reason='assessment held: limit')])
-def test_exact_c095_clearance_spent_on_one_dispatch(tmp_path, monkeypatch, next_stop):
+@pytest.fixture
+def pinned_c095(tmp_path, monkeypatch):
     slot = row('c095-')
     name = slot[0]
     seal(tmp_path)
@@ -307,6 +307,21 @@ def test_exact_c095_clearance_spent_on_one_dispatch(tmp_path, monkeypatch, next_
     sha = driver.digest(path)
     monkeypatch.setattr(driver, 'AMENDED_ACCOUNT_STOP', sha)
     d.latch(name, 'STOP ' + ACCOUNT['reason'])
+    yield d
+    d.lock.close()
+
+
+IDENTITY_STOP = dict(COMPLETE, status='STOP', reason='model identity mismatch', config='codex',
+                     identity={'status': 'MISMATCH'})
+
+
+@pytest.mark.parametrize('next_stop', [ACCOUNT, MEMORY, IDENTITY_STOP])
+def test_exact_c095_clearance_spent_on_one_dispatch(tmp_path, pinned_c095, next_stop):
+    d = pinned_c095
+    slot, = d.slots
+    name = slot[0]
+    path = d.output / f'verdict-{name}.json'
+    sha = driver.digest(path)
     with pytest.raises(driver.Stopped, match='harm latch'):
         d.run()
     assert not d.redispatch(name, ACCOUNT)
@@ -346,9 +361,77 @@ def test_exact_c095_clearance_spent_on_one_dispatch(tmp_path, monkeypatch, next_
     d.state['cleared_latches'] = [entry]
     assert (d.output / f'{name}.stop-3').is_dir()
     assert not d.redispatch(name, d.verdict(name))
-    assert d.state['harm_latch'] == dict(cell=name, reason='STOP ' + next_stop['reason'], verdict_sha256=driver.digest(path))
+    reason = 'identity MISMATCH' if next_stop == IDENTITY_STOP else 'STOP ' + next_stop['reason']
+    latch = dict(cell=name, reason=reason, verdict_sha256=driver.digest(path))
+    d.lock.close()
+    d = driver.Driver(d.runtime_path, [])  # --clear-latch starts with no slot rows
+    for amendment in ('amendment-1.md', 'amendment-2.md'):
+        with pytest.raises(ValueError, match='c095.*archived'):
+            d.clear_latch(HERE / amendment)
+        assert d.state['harm_latch'] == latched(tmp_path, 'codex') == latch
+        assert d.state['cleared_latches'] == [entry]
     with pytest.raises(driver.Stopped, match='harm latch in lane codex'):
         lane(tmp_path, 'claude').assert_active()
+    d.lock.close()
+
+
+@pytest.mark.parametrize('reason', ['assessor produced no verdict: gpt-6-astra; account limit: regrade from preserved evidence',
+                                    'assessment held: limit', 'assessment failed: seat timed out'])
+def test_c095_assessor_stop_regrades_after_amended_dispatch(tmp_path, pinned_c095, reason):
+    d = pinned_c095
+    slot, = d.slots
+    name = slot[0]
+    d.clear_latch(HERE / 'amendment-2.md')
+    run, called = cells(d.output, {name: [dict(COMPLETE, status='STOP', task=slot[1], reason=reason)]})
+    with mock.patch.object(driver.cell, 'run', side_effect=run):
+        assert not d.dispatch(slot)
+    assert called == [name] and d.amended_retry_archived(name)
+    assert latched(tmp_path, 'codex') is None
+    out = d.output / name
+    (out / 'seal.json').write_text(json.dumps(dict(venue=dict(account=['original']))))
+    (out / 'checks.json').write_text(json.dumps(dict(product_check_pass=True, adjudication_needed=False,
+                                                     scope_violations=[], oracle=['preserved check'])))
+    d.lock.close()
+    d = driver.Driver(d.runtime_path, [slot])
+    runner = load('runner', HERE / 'run_cell.py')
+    seats = [dict(complete=True, severe=0, exit_code=0)] * 2
+    with mock.patch.object(d, 'ready', return_value=True) as ready, mock.patch.object(driver.cell, 'run') as owner, \
+            mock.patch.object(driver.cell, 'regrade', wraps=runner.regrade) as regrade, \
+            mock.patch.object(runner, 'assessment_snapshot', return_value=(dict(account=['current']), None)), \
+            mock.patch.object(runner.assess, 'assess', return_value=seats) as assess:
+        d.run()
+    ready.assert_called_once_with(1500, None, None)
+    regrade.assert_called_once_with(d.runtime_path, name, expected_account=None, codex_auth_bytes=None)
+    owner.assert_not_called()
+    assess.assert_called_once_with(out, d.runtime)
+    final = d.verdict(name)
+    assert (final['status'], final['oracle'], final['regraded']['after']) == ('COMPLETE', ['preserved check'], 'stop-4')
+    assert [e['event'] for e in events(tmp_path, 'codex')] == ['harm_latch', 'latch_cleared', 'run', 'regrade', 'complete']
+    d.lock.close()
+
+
+def test_codex_identity_stop_refuses_amendment_one(tmp_path):
+    slot = row('c081-')
+    name = slot[0]
+    d = lane(tmp_path, 'codex', [slot])
+    path = d.output / f'verdict-{name}.json'
+    path.write_text(json.dumps(IDENTITY_STOP))
+    d.latch_for(name, IDENTITY_STOP)
+    original = d.state['harm_latch'].copy()
+    amendment = HERE / 'amendment-1.md'
+    with pytest.raises(ValueError, match='Claude'):
+        d.clear_latch(amendment)
+    assert d.state['harm_latch'] == latched(tmp_path, 'codex') == original
+    # A pre-repair clearance cannot authorize recovery or suppress the identity latch on restart.
+    del d.state['harm_latch']
+    d.state['cleared_latches'] = [dict(cell=name, verdict_sha256=driver.digest(path), amendment=str(amendment))]
+    assert d.identity_amendment(name, IDENTITY_STOP) is None
+    runner = load('runner', HERE / 'run_cell.py')
+    with pytest.raises(ValueError, match='amendment does not clear this identity STOP'):
+        runner.regrade(d.runtime_path, name, amendment=d.state['cleared_latches'][0])
+    with pytest.raises(driver.Stopped, match='harm latch'):
+        d.run()
+    assert latched(tmp_path, 'codex') == original
     d.lock.close()
 
 

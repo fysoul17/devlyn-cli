@@ -541,7 +541,8 @@ def regrade(runtime_path, name, *, expected_account=None, amendment=None, codex_
     out, verdict_path = output / name, output / f'verdict-{name}.json'
     record = json.loads(verdict_path.read_text())
     if amendment is not None:
-        if (record.get('status') != 'STOP' or record.get('reason') != 'model identity mismatch'
+        if (record.get('config') != 'claude' or record.get('status') != 'STOP'
+                or record.get('reason') != 'model identity mismatch'
                 or amendment.get('cell') != name or not amendment.get('amendment')
                 or amendment.get('verdict_sha256') != digest(verdict_path)):
             raise ValueError(f'{name}: amendment does not clear this identity STOP')

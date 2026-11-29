@@ -194,12 +194,6 @@ def codex_window_hold(runtime):
     return None
 
 
-def permits_clearance(name, sha, amendment):
-    """clear_latch records the resolved absolute path. Only the measured c095 digest restricts that path."""
-    return ((name, sha) != (AMENDED_SLOT, AMENDED_ACCOUNT_STOP)
-            or amendment == str(HERE / 'amendment-2.md'))
-
-
 def docker_fault(verdict):
     """A teardown that failed because the Docker daemon could not be reached: "Cannot connect to the Docker daemon" up
     to 0261's Docker, "failed to connect to the docker API" from Docker 29 (read in any letter case, as O9)."""
@@ -302,11 +296,14 @@ class Driver:
         latch = self.state.get('harm_latch')
         if not latch:
             raise ValueError('no harm latch to clear')
+        if self.amended_retry_archived(latch['cell']):
+            raise ValueError('c095 Amendment 2 retry already archived; its latch cannot be cleared')
         if self.verdict_sha(latch['cell']) != latch['verdict_sha256']:  # a lane's own end latches with no verdict
             raise ValueError('latched verdict changed before amendment')
         cleared = dict(cell=latch['cell'], amendment=str(Path(amendment).resolve()), verdict_sha256=latch['verdict_sha256'])
-        if not permits_clearance(latch['cell'], latch['verdict_sha256'], cleared['amendment']):
-            raise ValueError('the measured c095 account fault requires the 0267 amendment-2.md')
+        refusal = self.clearance_refusal(latch['cell'], latch['verdict_sha256'], cleared['amendment'])
+        if refusal:
+            raise ValueError(refusal)
         self.state.setdefault('cleared_latches', []).append(cleared)
         del self.state['harm_latch']
         self.event('latch_cleared', **cleared)
@@ -342,10 +339,6 @@ class Driver:
         if identity == 'MISMATCH' or (
                 (identity == 'UNVERIFIED' or (identity == 'UNKNOWN' and launched)) and not explained):
             reason = f'identity {identity}'
-        elif verdict.get('status') == 'STOP' and self.amended_retry_archived(name):
-            # Even byte-identical STOPs belong to different attempts once the cleared verdict is archived.
-            self.latch(name, f'STOP {verdict.get("reason", "")}', archived_sha=AMENDED_ACCOUNT_STOP)
-            return
         elif verdict.get('status') != 'STOP':
             if not isinstance(verdict.get('scope_violations'), list) or verdict['scope_violations']:
                 reason = 'scope_violations missing or non-empty'
@@ -362,29 +355,38 @@ class Driver:
         return digest(path) if name and path.is_file() else None
 
     def identity_amendment(self, name, verdict):
-        if not verdict or verdict.get('status') != 'STOP' or verdict.get('reason') != 'model identity mismatch':
+        if (not verdict or verdict.get('config') != 'claude' or verdict.get('status') != 'STOP'
+                or verdict.get('reason') != 'model identity mismatch'):
             return None
         return self.cleared_amendment(name, self.verdict_sha(name))
+
+    def clearance_refusal(self, name, sha, amendment):
+        if (name, sha) == (AMENDED_SLOT, AMENDED_ACCOUNT_STOP) and amendment != str(HERE / 'amendment-2.md'):
+            return 'the measured c095 account fault requires the 0267 amendment-2.md'
+        if name and amendment == str(HERE / 'amendment-1.md'):
+            verdict = self.verdict(name)
+            if (verdict and verdict.get('reason') == 'model identity mismatch' and verdict.get('config') != 'claude'):
+                return 'Amendment 1 identity recovery applies only to Claude cells'
+        return None
 
     def cleared_amendment(self, name, sha):
         return next((item for item in reversed(self.state.get('cleared_latches', ())) if item.get('amendment')
                      and sha and item.get('cell') == name and item.get('verdict_sha256') == sha
-                     and permits_clearance(name, sha, item['amendment'])), None)
+                     and not self.clearance_refusal(name, sha, item['amendment'])), None)
 
     def amended_retry_archived(self, name):
         """The ordinary archive is the durable receipt that c095 has spent its one amended redispatch."""
         return (name == AMENDED_SLOT and self.cleared_amendment(name, AMENDED_ACCOUNT_STOP)
                 and any(digest(path) == AMENDED_ACCOUNT_STOP for path in self.output.glob(f'verdict-{name}.stop-*.json')))
 
-    def latch(self, name, reason, *, archived_sha=None):
+    def latch(self, name, reason):
         """Set the harm latch for a slot's verdict (name), or with no slot for the lane's own end. A verdict whose latch
         an amendment cleared is not latched again; nothing else is exempt."""
         if self.state.get('harm_latch'):
             return
         sha = self.verdict_sha(name)
-        if sha and sha != archived_sha and any(item['cell'] == name and item['verdict_sha256'] == sha
-                                               and permits_clearance(name, sha, item.get('amendment'))
-                                               for item in self.state.get('cleared_latches', ())):
+        # A spent c095 clearance cannot suppress a new latch, even if the new verdict has identical bytes.
+        if self.cleared_amendment(name, sha) and not self.amended_retry_archived(name):
             return
         self.state['harm_latch'] = dict(cell=name, reason=reason, verdict_sha256=sha)
         self.event('harm_latch', cell=name, reason=reason)
