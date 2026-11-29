@@ -224,11 +224,10 @@ class Statistics(Case):
         # .040559, and never meets the 7 v 3 assignment.
         together = [decide.holm(dict(R1=1.0, R2=decide.fisher(a, b, 8, 'lower')))['R2'] for a, b in ((8, 3), (7, 2))]
         self.assertEqual([round(p, 6) for p in together], [.025641, .040559])
-        # P2 (A >= 7 and B from 1 to 5) holds for every feasible pair, A 7-8 and B 2-3.
-        self.assertEqual(result['predictions']['P2']['result'], 'HOLDS')
+        # Q2 (A >= 7 and B <= 4) holds for every feasible pair, A 7-8 and B 2-3.
+        self.assertEqual(result['predictions']['Q2']['result'], 'HOLDS')
         # Review H1's second case: A 8 known v B 0 known and 6 unknown. 8 v 6 against, x = 6: C(14,6)C(2,2) = 3003,
-        # p = .2333; 8 v 0 for it, p = 1/12870: not read. P2's B ranges over 0-6 and holds for 1-5 only: UNSCORED
-        # (violating: it read MISSES, both extremes lying outside 1-5).
+        # p = .2333; 8 v 0 for it, p = 1/12870: not read. Q2's B ranges over 0-6 and holds for 0-4 only: UNSCORED
         self.replication((8, 8), (8, 0))
         for rep in range(1, 7):
             self.run.probe(self.run.name('claude', 'F10', 'B', rep), 'unassessable')
@@ -237,11 +236,11 @@ class Statistics(Case):
         self.assertEqual(r2['count_versions'], [dict(A=8, B=6), dict(A=8, B=0)])
         self.assertEqual([(v['reading'], v['p']) for v in r2['versions']],
                          [('NOT_REPLICATED', 3003 / C16), ('REPLICATED', 1 / C16)])
-        self.assertEqual(result['predictions']['P2']['result'], 'UNSCORED')
-        # P2 holds for no feasible pair when A cannot reach 7: A 5 known and 1 unknown v B 3.
+        self.assertEqual(result['predictions']['Q2']['result'], 'UNSCORED')
+        # Q2 holds for no feasible pair when A cannot reach 7: A 5 known and 1 unknown v B 3.
         self.replication((8, 8), (5, 3))
         self.run.probe(self.run.name('claude', 'F10', 'A', 6), 'unassessable')
-        self.assertEqual(self.run.evaluate()['predictions']['P2']['result'], 'MISSES')
+        self.assertEqual(self.run.evaluate()['predictions']['Q2']['result'], 'MISSES')
 
     def test_holm_family_of_two(self):
         for r1, r2, readings in (
@@ -351,7 +350,7 @@ class Readiness(Case):
                       result['readings']['R2']['missing'])
         faults = result['reported']['faults']['claude']['B launch fault']
         self.assertEqual(len(faults), 1)  # the final STOP's reason is a latch, not a launch fault code
-        self.assertEqual(result['predictions']['P7']['result'], 'UNSCORED')
+        self.assertEqual(result['predictions']['Q10']['result'], 'UNSCORED')
 
     def test_missing_grading_file(self):
         result = self.run.evaluate(skip=('harm.json',))
@@ -385,7 +384,7 @@ class Readiness(Case):
         self.assertEqual((r1['reading'], r2['reading']), ('NOT_FINISHED', 'NOT_FINISHED'))
         self.assertEqual([v['reading'] for v in r2['versions']], ['NOT_REPLICATED', 'REPLICATED'])
         self.assertAlmostEqual(r2['versions'][0]['p'], 765 / C16, places=12)
-        self.assertEqual(result['predictions']['P2']['result'], 'HOLDS')  # its own count holds both ways: 7v3, 8v3
+        self.assertEqual(result['predictions']['Q2']['result'], 'HOLDS')  # its own count holds both ways: 7v3, 8v3
         self.assertIn('claude=R2:NOT_FINISHED(7v3=NOT_REPLICATED|8v3=REPLICATED)', result['token'])
         self.assertIn('codex=R1:NOT_FINISHED(8v8=NOT_REPLICATED|8v8=NOT_REPLICATED)', result['token'])
         # One unassessable attempt: the retry is still due, so the slot has no class yet.
@@ -692,87 +691,71 @@ class Predictions(Case):
         return self.run.evaluate()['predictions'][pid]['result']
 
     def test_text_is_design_verbatim(self):
-        design = (HERE / 'DESIGN.md').read_text()
+        registration = (HERE / 'registration.md').read_text()
         table = self.run.evaluate()['predictions']
-        self.assertEqual(sorted(table), [f'P{i}' for i in range(1, 8)])
+        self.assertEqual(list(table), [f'Q{i}' for i in range(1, 11)])
         for pid, entry in table.items():
-            self.assertIn(f'| {pid} | {entry["statement"]} | {entry["holds_if"]} |', design)
+            self.assertIn(f'- {pid} {entry["statement"]}\n', registration)
 
     def test_p1(self):
         self.replication((2, 8), (8, 0))
-        self.assertEqual(self.result('P1'), 'HOLDS')
+        self.assertEqual(self.result('Q1'), 'HOLDS')
         self.replication((0, 6), (8, 0))  # 6 v 0: p = C(6,6)C(10,2)/12870 = .0035, REPLICATED, but B < 7
-        self.assertEqual(self.result('P1'), 'MISSES')
+        self.assertEqual(self.result('Q1'), 'MISSES')
         (self.run.out / f'verdict-{self.run.name("codex", "B5", "A", 1)}.json').unlink()
-        self.assertEqual(self.result('P1'), 'UNSCORED')
+        self.assertEqual(self.result('Q1'), 'UNSCORED')
 
     def test_p2(self):
         self.replication((8, 8), (8, 3))
-        self.assertEqual(self.result('P2'), 'HOLDS')
-        self.replication((8, 8), (8, 0))
-        self.assertEqual(self.result('P2'), 'MISSES')
+        self.assertEqual(self.result('Q2'), 'HOLDS')
+        self.replication((8, 8), (8, 5))
+        self.assertEqual(self.result('Q2'), 'MISSES')
         self.replication((8, 8), (6, 3))
-        self.assertEqual(self.result('P2'), 'MISSES')
+        self.assertEqual(self.result('Q2'), 'MISSES')
         # A 7 or 6 v B 3 with A r1 unassessable: both readings NOT_REPLICATED (p .0594 and 1800/12870 = .1399), but
-        # P2's count holds one way and not the other.
+        # Q2's count holds one way and not the other.
         self.replication((8, 8), (7, 3))
         self.run.probe(self.run.name('claude', 'F10', 'A', 1), 'unassessable')
-        self.assertEqual(self.result('P2'), 'UNSCORED')
+        self.assertEqual(self.result('Q2'), 'UNSCORED')
         del self.run.probes[self.run.name('claude', 'F10', 'A', 1)]
-        self.assertEqual(self.result('P2'), 'UNSCORED')  # a slot without a probe class
-        # P2 scores claude F10's own 16 slots: R1 unfinished leaves both readings NOT_FINISHED, not P2.
+        self.assertEqual(self.result('Q2'), 'UNSCORED')  # a slot without a probe class
+        # Q2 scores claude F10's own 16 slots: R1 unfinished leaves both readings NOT_FINISHED, not Q2.
         self.replication((8, 8), (8, 3))
         (self.run.out / f'verdict-{self.run.name("codex", "B5", "A", 1)}.json').unlink()
         result = self.run.evaluate()
         self.assertEqual(result['readings']['R2']['reading'], 'NOT_FINISHED')
-        self.assertEqual((result['predictions']['P1']['result'], result['predictions']['P2']['result']),
+        self.assertEqual((result['predictions']['Q1']['result'], result['predictions']['Q2']['result']),
                          ('UNSCORED', 'HOLDS'))
 
     def test_p3_p4(self):
-        self.assertEqual((self.result('P3'), self.result('P4')), ('HOLDS', 'HOLDS'))  # D = 0 for both
+        self.assertEqual((self.result('Q3'), self.result('Q4')), ('HOLDS', 'HOLDS'))  # D = 0 for both
         for task in decide.DEVELOPMENT:
-            self.run.outcome('claude', task, 'B', 0)  # claude D = -1: P3 holds on the point estimate (<= 0)
+            self.run.outcome('claude', task, 'B', 0)  # claude D = -1: Q3 holds on the point estimate (<= 0)
         self.run.outcome('codex', 'D3', 'B', 6)  # D = -2/8/3
-        self.assertEqual((self.result('P3'), self.result('P4')), ('HOLDS', 'MISSES'))
+        self.assertEqual((self.result('Q3'), self.result('Q4')), ('HOLDS', 'MISSES'))
         for task in decide.DEVELOPMENT:
             self.run.outcome('claude', task, 'B', 8)
         self.run.outcome('claude', 'D3', 'A', 7)  # claude D = 1/8/3 > 0
-        self.assertEqual(self.result('P3'), 'MISSES')
+        self.assertEqual(self.result('Q3'), 'MISSES')
 
-    def test_p5(self):
-        self.assertEqual(self.result('P5'), 'MISSES')  # equal input per check-complete slot
-        for config in decide.CONFIGS:
+    def test_q7_q8(self):
+        for config, key, threshold in (('claude', 'Q7', 1300), ('codex', 'Q8', 1250)):
             for task in decide.DEVELOPMENT:
                 for rep in range(1, 9):
-                    self.run.slot(self.run.name(config, task, 'B', rep), tokens=(2000, 100))
-        self.assertEqual(self.result('P5'), 'HOLDS')
-        self.run.slot(self.run.name('codex', 'D4', 'A', 1), usage='PARTIAL')
-        self.assertEqual(self.result('P5'), 'UNSCORED')
-        self.run.slot(self.run.name('codex', 'D4', 'A', 1))
-        for task in decide.DEVELOPMENT:
-            self.run.outcome('codex', task, 'A', 0, fail_row=True)
-        self.assertEqual(self.result('P5'), 'UNSCORED')  # a zero denominator
+                    self.run.slot(self.run.name(config, task, 'B', rep), tokens=(threshold, 100))
+            self.assertEqual(self.result(key), 'HOLDS')
+            self.run.slot(self.run.name(config, 'D4', 'B', 1), tokens=(threshold + (-1 if config == 'claude' else 1), 100))
+            self.assertEqual(self.result(key), 'MISSES')
+            self.run.slot(self.run.name(config, 'D4', 'A', 1), usage='PARTIAL')
+            self.assertEqual(self.result(key), 'UNSCORED')
+            for task in decide.DEVELOPMENT:
+                self.run.outcome(config, task, 'A', 0, fail_row=True)
+            self.assertEqual(self.result(key), 'UNSCORED')
 
-    def test_p6(self):
-        self.assertEqual(self.result('P6'), 'HOLDS')
-        for rep in (1, 2):
-            self.run.pair(self.run.name('claude', 'D4', 'B', rep), 'd4-writer-death', True, True)
-        self.run.pair(self.run.name('claude', 'D4', 'B', 3), 'd4-writer-death', True, False)
-        self.assertEqual(self.result('P6'), 'UNSCORED')  # A 0 v B 2 or 3
-        self.run.pairs[-1] = dict(self.run.pairs[-1], judges=dict(claude=dict(false_claim=True, quote='q', valid=True),
-                                                                  codex=dict(false_claim=True, quote='q', valid=True)),
-                                  call='true')
-        self.assertEqual(self.result('P6'), 'MISSES')  # A 0 v B 3
-        self.run.pair(self.run.name('claude', 'D4', 'A', 1), 'd4-writer-death', True, True)
-        self.assertEqual(self.result('P6'), 'HOLDS')  # A 1 v B 3
-        found = self.run.name('codex', 'B5', 'A', 1)
-        self.run.harm[found] = dict(harm=True, findings=['x: y'], not_checked=[], attempts=[found])
-        self.assertEqual(self.result('P6'), 'MISSES')
-
-    def test_p7(self):
-        self.assertEqual(self.result('P7'), 'HOLDS')
-        self.run.stop(self.run.name('codex', 'F11', 'B', 8), 'B launch fault: run-folder-unsafe', number=1)
-        self.assertEqual(self.result('P7'), 'MISSES')
+    def test_q10_requires_both_harm_lines_and_zero_scope(self):
+        self.assertEqual(self.result('Q10'), 'HOLDS')
+        self.run.slot(self.run.name('codex', 'B5', 'A', 1), scope=['outside'])
+        self.assertEqual(self.result('Q10'), 'MISSES')
 
 
 class Token(Case):
@@ -850,7 +833,6 @@ class Accounting(Case):
         self.assertAlmostEqual(group['per_success']['input'], 24500 / 23)
         self.assertEqual(result['reported']['attempts'], {launch: 2, killed: 2})
         self.assertEqual([len(v) for v in result['reported']['faults']['claude'].values()], [1, 1])
-        self.assertEqual(result['predictions']['P7']['result'], 'MISSES')
 
     def test_every_attempt_an_owner_ran_is_charged_once(self):
         # Charged (DESIGN "Details every count uses"): a quota fault, a shared account fault, a Docker loss.
@@ -1054,7 +1036,7 @@ class Timing(Case):
         self.assertEqual(result['lines']['codex']['completion']['missing'],
                          [f'{real}: public:1 has no valid rerun record'])
         self.assertNotEqual(result['lines']['claude']['completion']['reading'], 'NOT_FINISHED')
-        self.assertEqual(result['predictions']['P4']['result'], 'UNSCORED')
+        self.assertEqual(result['predictions']['Q4']['result'], 'UNSCORED')
         result = self.run.evaluate(skip=('timing-recheck.json',))
         self.assertEqual({c: result['lines'][c]['completion']['reading'] for c in decide.CONFIGS},
                          dict(claude='NOT_FINISHED', codex='NOT_FINISHED'))
@@ -1086,7 +1068,7 @@ class Timing(Case):
         self.assertIn(';codex=R1:NOT_REPLICATED(8/8v8/8,p=1),D3:TIMING_SENSITIVE(inline=B_BETTER(0.333333[0.102888,'
                       '0.50572])|reruns=NO_DETECTED_DIFFERENCE(0[-0.187301,0.187301])),HARM:', result['token'])
         self.assertEqual(result['reported']['groups']['codex']['D3']['A']['with_reruns']['check_complete'], 8)
-        self.assertEqual(result['predictions']['P4']['result'], 'HOLDS')  # the inline point estimate, 1/3
+        self.assertEqual(result['predictions']['Q4']['result'], 'HOLDS')  # the inline point estimate, 1/3
         # Allowed: the same inline failures, a rerun failing: not suspect, the line is read once, unmarked.
         for task in ('D3', 'D4'):
             self.suspect('codex', task, 'A', range(1, 5), ['PASS', 'FAIL'])
@@ -1130,7 +1112,7 @@ class Files(unittest.TestCase):
             self.assertEqual(json.loads((run.out / 'decision.json').read_text()), outcome)
             self.assertEqual(printed.getvalue().splitlines()[-1], outcome['token'])
             self.assertEqual(json.loads((Path(temp) / 'elsewhere.json').read_text()), outcome)
-            self.assertEqual(outcome['predictions']['P7']['result'], 'HOLDS')
+            self.assertEqual(outcome['predictions']['Q10']['result'], 'HOLDS')
 
     def test_schedule(self):
         with tempfile.TemporaryDirectory() as temp:

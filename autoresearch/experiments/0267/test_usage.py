@@ -1,7 +1,7 @@
 """DESIGN Q7 offline: Codex B's `codex app-server` config read in model identity and usage accounting.
 
 Fixtures (fixtures/usage/) adapt 0265 evidence to the 0267 pins:
-- appserver-evidence.json: every path `devlyn run codex` 4.3.36 left in a SMOKE codex-B cell in the 0265 image (pins adapted) with
+- appserver-evidence.json: paths observed in a 0265 SMOKE codex-B cell with
   the pinned Codex (no credential; a recording shim stood in for the owner). It holds no trace, no rollout and no
   file the readers parse: the config read starts no thread.
 - appserver-thread/: the real trace of an app-server session that did start a thread (thread/start, no turn): the
@@ -107,6 +107,18 @@ class AppServerSession(unittest.TestCase):
         archived = json.loads((FIX / 'owner/usage-0257.json').read_text())
         self.assertEqual({k: used[k] for k in ('input_tokens', 'output_tokens', 'codex')},
                          {k: archived[k] for k in ('input_tokens', 'output_tokens', 'codex')})
+
+    def test_native_child_inherits_new_owner_seat(self):
+        out = self.cell_out('child', owner=True)
+        child = out / 'home/.codex/sessions/child.jsonl'
+        for model, effort, status in [('gpt-6.2-astra', 'xhigh', 'MATCH'), ('gpt-6-sol', 'high', 'MISMATCH'),
+                                      ('gpt-6.2-astra', 'high', 'MISMATCH')]:
+            with self.subTest(model=model, effort=effort):
+                rows = [dict(type='session_meta', payload=dict(id='child', parent_thread_id=OWNER,
+                             source={'subagent': 'review'})), dict(type='turn_context', payload=dict(
+                             model=model, effort=effort))]
+                child.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+                self.assertEqual(cell.identity(out, EVIDENCE['plan'])['status'], status)
 
     def test_c_appserver_model_seat_reads_mismatch(self):
         """Violating: an app-server session holding a model seat, beside the same owner."""

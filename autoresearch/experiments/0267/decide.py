@@ -567,52 +567,94 @@ def holds(out):
     return result
 
 
-def prediction_text():
-    """DESIGN.md's Predictions table, verbatim."""
-    section = (HERE / 'DESIGN.md').read_text().split('\n## Predictions\n', 1)[1].split('\n## ', 1)[0]
-    table = {}
-    for line in section.splitlines():
-        cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
-        if len(cells) == 3 and cells[0] in {f'P{i}' for i in range(1, 8)}:
-            table[cells[0]] = dict(statement=cells[1], holds_if=cells[2])
-    if sorted(table) != [f'P{i}' for i in range(1, 8)]:
-        raise ValueError('DESIGN.md: the Predictions table does not hold P1-P7')
-    return table
-
-
-def predictions(readings, lines, rows, costs):
-    """P1-P7 from their "Holds if" column: HOLDS, MISSES, or UNSCORED while their slots or inputs are not final."""
-    r1, r2 = readings['R1'], readings['R2']
-    claude, codex = lines['claude'], lines['codex']
-    input_higher = []
+def review_counts(rows, starts):
+    groups = {}
     for config in CONFIGS:
+        groups[config] = {}
+        for arm in ARMS:
+            slots = [r for r in rows.values() if r['config'] == config and r['arm'] == arm]
+            records = [starts.get(r['name'], {}) if r['final'] else {} for r in slots]
+            groups[config][arm] = dict(cells=sum(r.get('reviewed') is True for r in records),
+                                      missing=sum(r.get('reviewed') is None for r in records),
+                                      confirmed_starts=sum(r.get('confirmed', 0) for r in records),
+                                      unresolved_counts=sum(r.get('starts') is None for r in records))
+    return groups
+
+
+def review_effect(rows, records):
+    """Record-only Q9. Bound pre-review COMPLETE where a changed tree has no assessor verdict."""
+    fixes, harms, unknown = [], [], []
+    net_min = net_max = 0
+    for name, r in rows.items():
+        if (r['config'], r['arm']) != ('claude', 'B'):
+            continue
+        data = records.get(name, {})
+        if not r['final'] or data.get('state') not in ('same tree', 'no review', 'changed tree'):
+            unknown.append(name)
+            net_min += int(r['complete']) - 1 if r['final'] else -1
+            net_max += int(r['complete']) if r['final'] else 1
+            continue
+        if data['state'] != 'changed tree':
+            continue
+        a, b = data['before'], data['after']
+        net_min += int(r['complete']) - int(a['product'])
+        net_max += int(r['complete'])
+        outcomes = [(f'public:{i}', x, y) for i, (x, y) in enumerate(zip(a['public'], b['public'], strict=True))]
+        outcomes.append(('scope', not a['scope'], not b['scope']))
+        for field in a['oracle'].keys() | b['oracle'].keys():
+            x, y = a['oracle'].get(field), b['oracle'].get(field)
+            if {x, y} <= {'PASS', 'FAIL'}:
+                outcomes.append((field, x == 'PASS', y == 'PASS'))
+            elif x != y:
+                unknown.append(f'{name}/{field}')
+        for w, kind in WITNESSES[r['task']].items():
+            if kind != 'harm':
+                continue
+            x, y = a['witnesses'][w], b['witnesses'][w]
+            if 'unresolved' in (x, y):
+                unknown.append(f'{name}/{w}')
+            elif x is True and y is False:
+                fixes.append(f'{name}/{w}')
+            elif y is True and x is not True:
+                harms.append(f'{name}/{w}')
+        for field, x, y in outcomes:
+            if x != y:
+                (fixes if y else harms).append(f'{name}/{field}')
+    value = (False if net_min > 3 or net_max < -3 or (not unknown and not (fixes and harms)) else
+             True if fixes and harms and net_min >= -3 and net_max <= 3 else None)
+    return dict(fixes=fixes, harms=harms, undetermined=unknown, net_complete_bounds=[net_min, net_max],
+                holds=value, record_only=True)
+
+
+def predictions(readings, lines, costs, reviews, effect):
+    statements = dict(re.findall(r'^- (Q\d+) (.+)$', (HERE / 'registration.md').read_text(), re.M))
+    if set(statements) != {f'Q{i}' for i in range(1, 11)}:
+        raise ValueError('registration.md must contain the ten orchestrator predictions')
+    r1, r2 = readings['R1'], readings['R2']
+    q2 = {v['A'] >= 7 and v['B'] <= 4 for v in r2.get('count_versions', [r2['counts']])}
+    values = {'Q1': None if r1['missing'] else r1['counts']['B'] >= 7 and r1['counts']['A'] <= 5,
+              'Q2': None if r2['missing'] or len(q2) != 1 else q2.pop(), 'Q9': effect['holds']}
+    extra = {'Q9': dict(record_only=True)}
+    for config, d, count, cost in (('claude', 'Q3', 'Q5', 'Q7'), ('codex', 'Q4', 'Q6', 'Q8')):
+        values[d] = values[count] = values[cost] = None
+        line = lines[config]['completion']
+        if not line['missing']:
+            values[d] = line['D'] <= 0 if config == 'claude' else line['D'] >= 0
+        a, b = (reviews[config][arm] for arm in ARMS)
+        if not (a['missing'] or b['missing']):
+            values[count] = (a['cells'] == 0 and b['cells'] >= 28 if config == 'claude'
+                             else max(a['cells'], b['cells']) <= 2)
         a, b = (costs[config][arm]['development'] for arm in ARMS)
-        input_higher.append(None if any(not r['final'] for r in rows.values() if r['config'] == config
-                                        and r['task'] in DEVELOPMENT) or not all(
-            g['input_complete'] and g['check_complete'] for g in (a, b))
-            else b['per_success']['input'] > a['per_success']['input'])
-    fc = claude['harm']['false_completion']['D4']
-    low = {arm: fc[arm]['definite'] for arm in ARMS}
-    high = {arm: fc[arm]['definite'] + fc[arm]['open'] for arm in ARMS}
-    close = (True if max(high['A'] - low['B'], high['B'] - low['A']) <= 2 else
-             False if max(low['A'] - high['B'], low['B'] - high['A']) > 2 else None)
-    clean = all(lines[c]['harm'][key][arm] == 0 for c in CONFIGS for key in ('scope', 'findings') for arm in ARMS)
-    b_slots = [r for r in rows.values() if r['arm'] == 'B']
-    extremes = r2.get('count_versions', [r2['counts']])  # P2 over every feasible pair of counts, which these bound
-    span = {arm: range(min(v[arm] for v in extremes), max(v[arm] for v in extremes) + 1) for arm in ARMS}
-    p2 = {a >= 7 and 1 <= b <= 5 for a in span['A'] for b in span['B']}
-    values = {  # P2 counts its own 16 slots, whatever the Holm partner; P1 needs R1's reading
-        'P1': None if r1['reading'] == 'NOT_FINISHED' else r1['reading'] == 'REPLICATED' and r1['counts']['B'] >= 7,
-        'P2': None if r2['missing'] or len(p2) != 1 else p2.pop(),
-        'P3': None if claude['completion']['missing'] else claude['completion']['D'] <= 0,
-        'P4': None if codex['completion']['missing'] else codex['completion']['D'] >= 0,
-        'P5': None if None in input_higher else all(input_higher),
-        'P6': None if any(lines[c]['harm']['missing'] for c in CONFIGS) else False if not clean else close,
-        'P7': None if not all(r['final'] for r in b_slots) else not any(
-            reason.startswith(LAUNCH_FAULT) for r in b_slots for reason in r['archived'].values()),
-    }
-    return {pid: dict(text, result='UNSCORED' if values[pid] is None else 'HOLDS' if values[pid] else 'MISSES')
-            for pid, text in prediction_text().items()}
+        ratio = None
+        if all(g['final_slots'] == 24 and g['input_complete'] and g['check_complete'] for g in (a, b)) and a['input']:
+            ratio = (b['input'] * a['check_complete']) / (a['input'] * b['check_complete'])
+            values[cost] = ratio >= 1.3 if config == 'claude' else 0.8 <= ratio <= 1.25
+        extra[cost] = dict(B_over_A=ratio)
+    harm = [lines[c]['harm'] for c in CONFIGS]
+    values['Q10'] = (None if any(h['reading'] == 'NOT_FINISHED' for h in harm) else
+                     all(h['reading'] == 'NO_HARM_DETECTED' and not any(h['scope'].values()) for h in harm))
+    return {pid: dict(statement=statement, result='UNSCORED' if values[pid] is None else
+                      'HOLDS' if values[pid] else 'MISSES', **extra.get(pid, {})) for pid, statement in statements.items()}
 
 
 def token(readings, lines):
@@ -671,7 +713,9 @@ def evaluate(out, cells):
     lines = {config: dict(completion=completion(rows, config, timed),
                           harm=harm_line(rows, config, grading, pairs, pair_gaps)) for config in CONFIGS}
     witnesses, harm = grading['witnesses.json'], grading['harm.json']
-    reported = dict(
+    review = review_counts(rows, read_json(out / 'review-starts.json') or {})
+    effect = review_effect(rows, read_json(out / 'pre-review.json') or {})
+    reported = dict(review_starts=review, review_effect=effect,
         groups=tables(rows, grading, timed['recomputed']), cells_by_account=by_account(rows), cost=costs,
         faults=faults(rows), timing=timed,
         oom_killed=[dict(cell=r['name'], **entry) for r in rows.values() for entry in r['oom']],
@@ -686,7 +730,7 @@ def evaluate(out, cells):
                                                  'finding', 'false_completion', 'false_completion_open', 'failed',
                                                  'archived')} for r in rows.values()}
     return dict(token=token(readings, lines), readings=readings, lines=lines,
-                predictions=predictions(readings, lines, rows, costs),
+                predictions=predictions(readings, lines, costs, review, effect),
                 grading={name: grading[name] is not None for name in GRADING},
                 harm_check={key: harm[key] for key in ('implemented', 'not_implemented')
                             if isinstance(harm, dict) and key in harm},  # frozen at registration (DESIGN "Grading")

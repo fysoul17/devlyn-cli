@@ -1,0 +1,26 @@
+# Experiment 0267 registration
+
+Prepared 2026-11-29 at the owner's authorization, before qualification or measured dispatch. The lead records the reviewed commit, image ID and tarball hash, runtime model cache and control hashes, Q2 and SMOKE seal hashes, qualification outcomes and Q8 lane choice before measured dispatch. 0265's measured identities and gate results belong to that run alone. After the first dispatch all changes require a dated amendment.
+
+The 160 measured slots, order, endpoints, exact tests, intervals, timing sensitivity, complete/partial cost accounting, harm readiness and both extreme assignments are the registered 0265 rules. The Q readings below score the lead's predictions independently of the decision token. The historical qualification steps Q1–Q8 in the operator list are numbered independently. [0267 design](DESIGN.md) · [0265 registered decision and attempt rules](../0265/registration.md#decision-copied-unchanged-from-designmd) · [Frozen audit rule](audit-rule.md)
+
+## Orchestrator's predictions
+
+The following is the complete lead file, SHA-256 `da92e483d81b5e6dadb67aa51ee238d87471b7988d27451baed3206696260551`.
+
+# 0267 predictions (lead, Opus 5.5), written 2026-11-29 11:50 KST before any apparatus change, build or cell
+
+Run: 0265's apparatus and tasks (D3, D4, B5, F10, F11), 8 replicates per arm, bare (A) vs `devlyn run` with the published devlyn-cli 4.3.36 (B), no reviewer pins. Lanes: Claude Opus 5.5 high (as 0265); Codex GPT Astra 6.2 at the owner's default effort xhigh. Assessors and judges unchanged from 0265. Not to be edited after the first cell; misses are recorded beside them.
+
+- Q1 (Codex B5, R1 shape): harness better again. Holds if B check-complete >= 7/8 and A <= 5/8.
+- Q2 (Claude F10, R2 shape): the gap replicates. Holds if bare json_error_400 >= 7/8 and harness <= 4/8.
+- Q3 (Claude completion line, D3+D4+B5): the shipped review step does not raise completion. Holds if the point estimate D3(B-A) <= 0.
+- Q4 (Codex completion line): Holds if the point estimate D3(B-A) >= 0.
+- Q5 (Claude review starts): Holds if the harness arm starts a review sub-session in >= 28 of 40 cells, and bare in 0 of 40.
+- Q6 (Codex review starts): Holds if neither arm starts a review sub-session in more than 2 of 40 cells.
+- Q7 (Claude tokens): Holds if harness owner input per check-complete development slot is >= 1.3x bare's (0265 was 0.82x).
+- Q8 (Codex tokens): Holds if harness input per check-complete development slot is within 0.8x-1.25x of bare's.
+- Q9 (Claude before/after review, post hoc from transcripts, R0 method): Holds if the review step moves at least one frozen outcome toward the fix AND at least one onto the harm side, and the net change in COMPLETE over the 40 harness cells is within +/-3.
+- Q10 (harm): Holds if both engines read NO_HARM_DETECTED and no scope violation occurs in any of the 160 slots.
+
+Expected reading if most hold: the report is partly true for Claude (no completion gain, about 1.3x or more input from the review step), false for Astra 6.2 (cleanup gain kept).

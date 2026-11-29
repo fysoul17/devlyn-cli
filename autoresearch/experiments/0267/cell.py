@@ -28,6 +28,32 @@ lines, docker = legacy.lines, legacy.docker
 preserve_tmp = legacy.preserve_tmp
 
 
+def native_rollouts(out):
+    """0233's turn-context reader with 0.169.1 SessionMeta.parent_thread_id for dedicated review threads."""
+    found = {}
+    for path in (out / 'home/.codex/sessions').rglob('*.jsonl'):
+        rows = lines(path)
+        meta = next((r['payload'] for r in rows if r.get('type') == 'session_meta'), None)
+        if meta is None:
+            continue
+        source = meta.get('source')
+        sub = source.get('subagent') if isinstance(source, dict) else None
+        parent = meta.get('parent_thread_id')
+        if isinstance(sub, dict) and 'thread_spawn' in sub:
+            spawn_parent = sub['thread_spawn']['parent_thread_id']
+            if parent is not None and parent != spawn_parent:
+                raise ValueError('native child parent differs from thread_spawn')
+            parent = spawn_parent
+        contexts = [r['payload'] for r in evidence.usage0222.own_events(rows) if r.get('type') == 'turn_context']
+        found[meta['id']] = dict(models={r.get('model') for r in contexts} - {None},
+                                 efforts={r.get('effort') for r in contexts} - {None},
+                                 parent=parent, review=sub == 'review')
+    return found
+
+
+evidence.native_rollouts = native_rollouts
+
+
 def identity(out, plan):
     """0233's identity plus one 0267 rule (DESIGN Q7). `devlyn run codex` reads its config through `codex app-server`
     before it starts the owner, so in a Codex cell a traced session whose trace did not start at or after the owner's

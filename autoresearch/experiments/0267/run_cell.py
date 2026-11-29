@@ -47,6 +47,7 @@ def load(name, path=None):
 
 prepare, cell_run, usage, locate, check, assess, quota = (load(n) for n in (
     'prepare', 'cell', 'record_usage', 'locate', 'check', 'assess', 'quota'))
+usage.evidence.native_rollouts = cell_run.native_rollouts
 base = load('run_cell0222', HERE.parent / '0222/run_cell.py')
 instructions = load('instructions')
 MIN_TOKEN_SECONDS = prepare.WALL_SECONDS + 900  # 3,600: no copied token is refreshed inside a cell
@@ -319,7 +320,7 @@ def run(runtime_path, name, task, arm, config, *, expected_account=None):
                  for module, path in MODULES.items()},
         models_cache_sha256=digest(runtime['models_cache']), imported=imported,
         instructions_seal_sha256=digest(Path(runtime['output']).parent / 'instructions.seal.json'),
-        endpoints_sha256=digest(HERE / 'endpoints.json'),
+        endpoints_sha256=digest(HERE / 'endpoints.json'), codex_owner_sha256=digest(HERE / 'codex-owner.json'),
         source_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=HERE, text=True).strip(),
         apparatus={p.name: digest(p) for p in sorted(HERE.glob('*.py'))} |
                   {'0232/common.txt': digest(HERE.parent / '0232/common.txt')},
