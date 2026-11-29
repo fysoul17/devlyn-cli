@@ -142,7 +142,7 @@ def run(out, runtime):
             process = subprocess.Popen(['docker', 'start', '-a', cid], stdout=stdout, stderr=stderr)
             watcher = None
             try:
-                watcher = subprocess.Popen([sys.executable, str(HERE / 'cut_watch.py'), plan['engine']],
+                watcher = subprocess.Popen([sys.executable, str(HERE / 'cut_watch.py'), cid, plan['engine']],
                                            cwd=out, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError) as exc:

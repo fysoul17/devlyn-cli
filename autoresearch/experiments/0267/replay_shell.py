@@ -137,16 +137,6 @@ class Shell:
         self.work = self.cwd = work
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-        self.proc.stdin.write(b"""git() {
-    local subcommand=$1
-    shift
-    case "$subcommand" in
-        diff|show|log) set -- --no-ext-diff --no-textconv "$@" ;;
-    esac
-    GIT_OPTIONAL_LOCKS=0 command git -c core.fsmonitor=false "$subcommand" "$@"
-}
-""")
-
     def run(self, script, expected, timeout):
         command = (f'builtin source {shlex.quote(str(script))} </dev/null >/dev/null 2>&1\n'
                    'builtin printf "%s\\n" "$?"\nbuiltin pwd -P\n')

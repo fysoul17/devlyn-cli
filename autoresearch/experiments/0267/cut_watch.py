@@ -1,6 +1,5 @@
 """Host-only observer of docker start -a's existing output file. The owner never writes to our pipe."""
 from concurrent.futures import ThreadPoolExecutor
-import datetime
 import hashlib
 import json
 import os
@@ -11,6 +10,7 @@ import sys
 import time
 
 from cut_copy import Changed, MIB, directory, regular
+from reviews import shell_launch
 
 HERE = Path(__file__).resolve().parent
 ARCHIVES = 4 * MIB
@@ -21,7 +21,8 @@ def triggers(engine, event):
     if engine == 'claude':
         if event.get('type') == 'assistant':
             for b in event['message']['content']:
-                if b['type'] == 'tool_use' and b['name'] in ('Agent', 'Task'):
+                if b['type'] == 'tool_use' and (b['name'] in ('Agent', 'Task') or
+                        b['name'] == 'Bash' and shell_launch(b['input']['command'])[0]):
                     yield b['id']
         return
     item = event.get('item') or event.get('payload') or event
@@ -33,8 +34,10 @@ def triggers(engine, event):
         yield item.get('id') or event.get('thread_id') or event.get('uuid')
 
 
-def copy(trigger_ns):
-    argv = [sys.executable, '-IB', str(HERE / 'cut_copy.py'), str(ARCHIVES), str(trigger_ns)]
+def copy(cid):
+    src = (HERE / 'cut_copy.py').read_text()
+    argv = ['docker', 'exec', '-w', '/', cid, '/usr/bin/timeout', '-s', 'KILL', '6',
+            '/usr/local/bin/python3', '-IB', '-c', src, str(ARCHIVES)]
     proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
     if proc.returncode == 3:
         raise Changed('concurrent product change')
@@ -58,22 +61,21 @@ def write(path, value):
     temp.replace(path)
 
 
-def take(trigger_ns, fd, owner_fd, copier):
+def take(cid, fd, owner_fd, copier):
     start = time.time_ns()
     data, reason, raced = b'', None, False
     try:
-        data = copier(trigger_ns)
+        data = copier(cid)
     except Changed:
         raced = True
-        reason = 'product changed or missing at the review boundary'
+        reason = 'product changed during copy'
     except Exception as exc:
         reason = f'snapshot unavailable ({type(exc).__name__})'
     # Sample high-water marks AFTER the copy, even if the tailer hasn't read those bytes yet.
     end = time.time_ns()
     size = os.fstat(fd).st_size
-    owner_size = size if fd == owner_fd else os.fstat(owner_fd).st_size
-    return data, dict(start_ns=start, end_ns=end, stream_bytes=size, stdout_bytes=owner_size,
-                      host_passes=2 if data else 0, missing=reason, raced=raced)
+    return data, dict(start_ns=start, end_ns=end, stream_bytes=size,
+                      stdout_bytes=size if fd == owner_fd else os.fstat(owner_fd).st_size, missing=reason, raced=raced)
 
 
 def review_rollouts(visited):
@@ -98,7 +100,7 @@ def review_rollouts(visited):
         return
 
 
-def follow(engine, stopped, copier=copy):
+def follow(cid, engine, stopped, copier=copy):
     dest = Path('review-cuts')
     dest.mkdir(mode=0o700)
     records, active, wait_next, seen, visited = [], {}, {}, set(), set()
@@ -166,11 +168,7 @@ def follow(engine, stopped, copier=copy):
                             if used >= ARCHIVES or done:
                                 rec['missing'] = 'archive limit or owner ended'
                             else:
-                                trigger_ns = ref['seen_ns']
-                                if event.get('timestamp'):
-                                    timestamp = datetime.datetime.fromisoformat(event['timestamp'])
-                                    trigger_ns = min(trigger_ns, int(timestamp.timestamp() * 1e9))
-                                active[i] = pool.submit(take, trigger_ns, stream.fileno(), streams['stdout'].fileno(), copier)
+                                active[i] = pool.submit(take, cid, stream.fileno(), streams['stdout'].fileno(), copier)
                             dirty.add(i)
                     buffer[source] = line, offset, partial
                 for i, future in list(active.items()):
