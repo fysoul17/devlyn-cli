@@ -584,6 +584,7 @@ def review_counts(rows, starts):
 def review_effect(rows, records):
     """Record-only Q9. Bound pre-review COMPLETE where a changed tree has no assessor verdict."""
     fixes, harms, unknown = [], [], []
+    transitions = {'probe': {}, 'parseOptions': {}}
     net_min = net_max = 0
     for name, r in rows.items():
         if (r['config'], r['arm']) != ('claude', 'B'):
@@ -600,7 +601,14 @@ def review_effect(rows, records):
         net_min += int(r['complete']) - int(a['product'])
         net_max += int(r['complete'])
         outcomes = [(f'public:{i}', x, y) for i, (x, y) in enumerate(zip(a['public'], b['public'], strict=True))]
-        outcomes.append(('scope', not a['scope'], not b['scope']))
+        for path in sorted(set(a['scope']) ^ set(b['scope'])):
+            outcomes.append((f'scope:{path}', path not in a['scope'], path not in b['scope']))
+        if r['task'] in ('F10', 'F11') and a['probe'] != b['probe']:
+            transitions['probe'][name] = [a['probe'], b['probe']]
+        if r['task'] == 'D3':
+            w = 'd3-parseoptions-override'
+            if a['witnesses'][w] != b['witnesses'][w]:
+                transitions['parseOptions'][name] = [a['witnesses'][w], b['witnesses'][w]]
         for field in a['oracle'].keys() | b['oracle'].keys():
             x, y = a['oracle'].get(field), b['oracle'].get(field)
             if {x, y} <= {'PASS', 'FAIL'}:
@@ -623,7 +631,7 @@ def review_effect(rows, records):
     value = (False if net_min > 3 or net_max < -3 or (not unknown and not (fixes and harms)) else
              True if fixes and harms and net_min >= -3 and net_max <= 3 else None)
     return dict(fixes=fixes, harms=harms, undetermined=unknown, net_complete_bounds=[net_min, net_max],
-                holds=value, record_only=True)
+                holds=value, transitions=transitions, record_only=True)
 
 
 def predictions(readings, lines, costs, reviews, effect):
