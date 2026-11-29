@@ -5,6 +5,7 @@ import datetime
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -33,6 +34,7 @@ _COPY = tempfile.TemporaryDirectory()  # driver.py loads run_cell from its own f
 shutil.copyfile(HERE / 'driver.py', Path(_COPY.name) / 'driver.py')
 shutil.copyfile(HERE / 'fixtures/driver/run_cell.py', Path(_COPY.name) / 'run_cell.py')
 driver = load('driver', Path(_COPY.name) / 'driver.py')
+driver.HERE = HERE  # clearance identity is the real experiment's amendment file
 
 CELLS = driver.rows([str(HERE / 'cells.tsv')])
 WINDOWS = {name: {'used': 0, 'resets': '2026-11-12T00:00:00+00:00'} for name in ('seven_day', 'five_hour')}
@@ -89,7 +91,7 @@ def host(free=None, *, check_codex=False):
     stack.enter_context(mock.patch.object(driver.Driver, 'image', return_value=True))
     stack.enter_context(mock.patch.object(driver.Driver, 'cell_disk', return_value=True))
     if not check_codex:
-        stack.enter_context(mock.patch.object(driver, 'codex_window_hold', return_value=None))
+        stack.enter_context(mock.patch.object(driver, 'approved_codex_login', return_value=b'fixture login'))
     return stack
 
 
@@ -134,10 +136,10 @@ def cells(output, outcomes):
     ('claude', .9499, True), ('claude', .95, False), ('codex', .95, False), ('codex', 1, False)])
 def test_codex_weekly_cap_in_readiness(tmp_path, codex_usage, lane_name, used, ready):
     d = lane(tmp_path, lane_name)
-    auth = tmp_path / 'acct_fixture/auth.json'
-    auth.parent.mkdir()
-    auth.touch()
-    d.runtime['codex_auth'] = str(auth)
+    auth = Path.home() / '.devlyn/cli-accounts/codex/acct_fixture/auth.json'
+    auth.parent.mkdir(parents=True)
+    auth.write_bytes(b'pool login')
+    d.runtime_path.write_text(json.dumps(dict(d.runtime, codex_auth=str(auth))))
     board = json.loads(codex_usage.read_text())
     board['clis'][0]['accounts'][1]['windows'][0]['usedFraction'] = used
     codex_usage.write_text(json.dumps(board))
@@ -145,10 +147,62 @@ def test_codex_weekly_cap_in_readiness(tmp_path, codex_usage, lane_name, used, r
             mock.patch.object(driver.cell, 'claude_limits', return_value=WINDOWS) as claude:
         assert d.ready() is ready
         assert claude.call_count == int(ready)
-    if not ready:
+    if ready:
+        assert d.approved_codex == auth.read_bytes()
+    else:
         event = events(tmp_path, lane_name)[-1]
         assert (event['event'], event['reason']) == ('hold', 'Codex 7d window at or above 95%')
         assert 'harm_latch' not in d.state and not list(d.output.glob('verdict-*.json'))
+    d.lock.close()
+
+
+@pytest.mark.parametrize('case', ['unrelated', 'symlink file', 'symlink folder', 'symlink pool',
+                                  'parent traversal', 'absent file', 'directory', 'fifo',
+                                  'duplicate accountRef', 'mismatched digest'])
+def test_pool_reading_requires_its_registered_credential(tmp_path, codex_usage, case):
+    pool = Path.home() / '.devlyn/cli-accounts/codex'
+    auth = pool / 'acct_fixture/auth.json'
+    auth.parent.mkdir(parents=True)
+    other = tmp_path / 'unrelated-copy/acct_fixture/auth.json'
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b'unrelated login')
+    if case == 'unrelated':
+        auth = other
+    elif case == 'symlink file':
+        auth.symlink_to(other)
+    elif case == 'symlink folder':
+        auth.parent.rmdir()
+        auth.parent.symlink_to(other.parent)
+    elif case == 'symlink pool':
+        pool.rename(pool.with_name('original'))
+        pool.symlink_to(other.parent.parent)
+    elif case == 'parent traversal':
+        auth = pool / 'acct_fixture/../acct_fixture/auth.json'
+        auth.write_bytes(b'named login')
+    elif case == 'directory':
+        auth.mkdir()
+    elif case == 'fifo':
+        os.mkfifo(auth)
+    elif case != 'absent file':
+        auth.write_bytes(b'named login')
+        board = json.loads(codex_usage.read_text())
+        accounts = board['clis'][0]['accounts']
+        if case == 'duplicate accountRef':
+            accounts.append(accounts[1])
+        else:
+            accounts[1]['credentialSha256'] = driver.digest(other)
+        codex_usage.write_text(json.dumps(board))
+    assert driver.codex_window_hold({'codex_auth': str(auth)}) is not None
+
+
+def test_torn_runtime_after_a_pass_holds(tmp_path, codex_usage):
+    d = lane(tmp_path, 'codex')
+    with host(check_codex=True), mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
+            mock.patch.object(driver.cell, 'claude_limits', return_value=WINDOWS):
+        assert d.ready()
+        d.runtime_path.write_text('{')
+        assert not d.ready() and d.approved_codex is None
+    assert d.state['current']['event'] == 'hold' and 'runtime file' in d.state['current']['reason']
     d.lock.close()
 
 
@@ -256,9 +310,19 @@ def test_exact_c095_clearance_spent_on_one_dispatch(tmp_path, monkeypatch, next_
     with pytest.raises(driver.Stopped, match='harm latch'):
         d.run()
     assert not d.redispatch(name, ACCOUNT)
-    d.clear_latch(HERE / 'amendment-2.md')
+    elsewhere = tmp_path / 'amendment-2.md'
+    elsewhere.write_bytes((HERE / 'amendment-2.md').read_bytes())
+    for wrong_file in (HERE / 'amendment-1.md', elsewhere):
+        with pytest.raises(ValueError, match='amendment-2'):
+            d.clear_latch(wrong_file)
+        assert d.state['harm_latch']['verdict_sha256'] == sha
+    alias = tmp_path / 'clearance'
+    alias.symlink_to(HERE / 'amendment-2.md')
+    d.clear_latch(alias)
     entry, = d.state['cleared_latches']
-    for wrong in (dict(entry, cell='other'), dict(entry, verdict_sha256='old'), dict(entry, amendment='')):
+    for wrong in (dict(entry, cell='other'), dict(entry, verdict_sha256='old'), dict(entry, amendment=''),
+                  dict(entry, amendment=str(HERE / 'amendment-1.md')),
+                  dict(entry, amendment=str(tmp_path / 'amendment-2.md'))):
         d.state['cleared_latches'] = [wrong]
         assert not d.redispatch(name, ACCOUNT)
     d.state['cleared_latches'] = [entry]
@@ -276,6 +340,10 @@ def test_exact_c095_clearance_spent_on_one_dispatch(tmp_path, monkeypatch, next_
         d.run()
     assert called == [name]
     assert driver.digest(d.output / f'verdict-{name}.stop-3.json') == sha
+    assert d.amended_retry_archived(name)
+    d.state['cleared_latches'] = [dict(entry, amendment=str(elsewhere))]
+    assert not d.amended_retry_archived(name)
+    d.state['cleared_latches'] = [entry]
     assert (d.output / f'{name}.stop-3').is_dir()
     assert not d.redispatch(name, d.verdict(name))
     assert d.state['harm_latch'] == dict(cell=name, reason='STOP ' + next_stop['reason'], verdict_sha256=driver.digest(path))
@@ -622,7 +690,7 @@ class Guards(unittest.TestCase):
                     with mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
                             mock.patch.object(driver.cell, 'claude_limits', return_value=WINDOWS) as limits, \
                             mock.patch.object(driver.Driver, 'image', return_value=True), \
-                            mock.patch.object(driver, 'codex_window_hold', return_value=None), \
+                            mock.patch.object(driver, 'approved_codex_login', return_value=b'fixture login'), \
                             mock.patch.object(driver.shutil, 'disk_usage', return_value=mock.Mock(free=20 * GIB)), \
                             mock.patch.object(driver.subprocess, 'run', docker):
                         d = lane(root, 'codex')
@@ -1120,6 +1188,7 @@ class Faults(unittest.TestCase):
             path.write_text(json.dumps(dict(status='STOP', reason='assessment failed: timeout',
                                             identity={'status': 'MATCH'}, owner_status='EXITED_0')))
             d.approved_account = ['account', 'org']
+            d.approved_codex = b'checked before regrade'
 
             def regrade(*_args, **_kwargs):
                 path.write_text(json.dumps(COMPLETE))
@@ -1129,7 +1198,8 @@ class Faults(unittest.TestCase):
                     mock.patch.object(driver.cell, 'run') as run:
                 self.assertTrue(d.dispatch(row('c001-')))
                 run.assert_not_called()
-            regraded.assert_called_once_with(d.runtime_path, name, expected_account=['account', 'org'])
+            regraded.assert_called_once_with(d.runtime_path, name, expected_account=['account', 'org'],
+                                             codex_auth_bytes=b'checked before regrade')
 
     def test_docker_29_daemon_loss_reads_as_a_docker_fault(self):
         # Docker 29.9.2's own answer with the daemon unreachable (checked on this host with a dead DOCKER_HOST), and
@@ -1413,7 +1483,7 @@ class Accounts(unittest.TestCase):
             first, second = ['first', 'org'], ['second', 'org']
             dispatched = []
 
-            def run(_runtime, name, *_args, expected_account=None):
+            def run(_runtime, name, *_args, expected_account=None, codex_auth_bytes=None):
                 dispatched.append((name, expected_account))
                 if len(dispatched) == 2:  # the login moved to `second` between ready() and the cell's own read
                     return 3

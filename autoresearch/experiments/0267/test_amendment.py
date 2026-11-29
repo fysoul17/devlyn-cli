@@ -284,6 +284,7 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     lane = driver.Driver(runtime, slots)
     monkeypatch.setattr(lane, 'ready', Mock(return_value=True))
     lane.approved_account = ['current']
+    lane.approved_codex = b'checked for identity recovery'
     monkeypatch.setattr(runner, 'assessment_snapshot', Mock(return_value=(dict(account=['current']), None)))
     checks = dict(product_check_pass=not case.startswith('checks changed'), adjudication_needed=False,
                   scope_violations=[], oracle=['full deterministic checks'])
@@ -346,6 +347,8 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
         lane.run()  # a restart skips the finished slot
         assert runner.check.check.call_count == int(not retry)
         runner.assess.assess.assert_called_once()
+        runner.assessment_snapshot.assert_called()
+        assert all(call.args[1] == lane.approved_codex for call in runner.assessment_snapshot.call_args_list)
         lane.ready.assert_called_once_with(1500, None, None)
     else:
         with pytest.raises(driver.Stopped):

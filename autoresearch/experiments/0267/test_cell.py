@@ -874,7 +874,7 @@ class Arms(unittest.TestCase):
         self.assertEqual(set(run_cell.check.ROWS), {'B5', 'F10', 'F11'})
         self.assertIs(inspect.signature(run_cell.claude_limits).parameters['access_token'].default,
                       inspect.Parameter.empty)
-        self.assertEqual(list(inspect.signature(run_cell.assessment_snapshot).parameters), ['runtime'])
+        self.assertEqual(list(inspect.signature(run_cell.assessment_snapshot).parameters), ['runtime', 'codex_auth_bytes'])
         self.assertNotIn('venue', inspect.signature(run_cell.grade).parameters)
         self.assertFalse(hasattr(run_cell, 'diagnostics') or 'diagnostics' in run_cell.MODULES)
 

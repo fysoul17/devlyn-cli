@@ -17,9 +17,9 @@ def image_identity(runtime):
     return True
 
 
-def run(runtime_path, name, task, arm, config, *, expected_account=None):
+def run(runtime_path, name, task, arm, config, *, expected_account=None, codex_auth_bytes=None):
     raise AssertionError('a driver test must fake the cell')
 
 
-def regrade(runtime_path, name, *, expected_account=None, amendment=None):
+def regrade(runtime_path, name, *, expected_account=None, amendment=None, codex_auth_bytes=None):
     raise AssertionError('a driver test must fake the regrade')

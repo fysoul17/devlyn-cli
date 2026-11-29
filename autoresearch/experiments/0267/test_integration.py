@@ -450,6 +450,11 @@ def endpoints(request, timeout=None):
             login.write_text('account-second')
         return Endpoint(json.dumps({'account': {'uuid': account}, 'organization': {'uuid': ORGANIZATION}}).encode())
     if url.endswith('/api/oauth/usage'):
+        if consume('switch-codex-after-weekly-check'):
+            auth = state() / 'home/.codex/auth.json'
+            login = json.loads(auth.read_bytes())
+            login['tokens']['account_id'] = 'changed-after-check'
+            auth.write_text(json.dumps(login))
         note('usage.jsonl', dict(pid=os.getpid()))
         if os.environ.pop('FAKE_429_ONCE', None):
             raise urllib.error.HTTPError(url, 429, 'Too Many Requests', {}, None)
@@ -643,14 +648,22 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(set(seal['controls']), {'claude --strict-mcp-config', 'codex --strict-mcp-config', 'reader'})
         self.assertFalse(list((self.root / 'scratch').glob('q2-probe-*')))
         self.assertFalse(list((self.fake / 'containers').glob('devlyn-0267-q2-*')))
+        auth = self.fake / 'home/.codex/auth.json'
+        original = auth.read_bytes()
+        (self.fake / 'switch-codex-after-weekly-check').touch()
         code, stderr = self.finish(self.driver('smoke', HERE / 'smoke.tsv'))
         self.assertEqual(code, 0, stderr[-3000:])
         smoke = ['smoke-claude-A', 'smoke-claude-B', 'smoke-codex-A', 'smoke-codex-B']
         self.assertEqual({name: self.verdict(name)['status'] for name in smoke}, dict.fromkeys(smoke, 'COMPLETE'))
         for name in smoke:
             verdict = self.verdict(name)
+            account = CODEX_ACCOUNT if name == smoke[0] else 'changed-after-check'
+            fingerprint = hashlib.sha256(account.encode()).hexdigest()[:12]
+            self.assertEqual((verdict['codex_account'], verdict['assessment_venue']['codex_account']),
+                             (fingerprint, fingerprint))
             self.assertEqual((verdict['identity']['status'], verdict['teardown'], verdict['usage'], verdict['oom_killed']),
                              ('MATCH', 'CLEAN', 'COMPLETE', False), name)
+        auth.write_bytes(original)
         forms = self.tool(HERE / 'instructions.py', 'seal-forms', self.runtime['smoke'])
         self.assertEqual(forms.returncode, 0, forms.stderr)
         seal = json.loads((self.root / 'instructions.seal.json').read_text())

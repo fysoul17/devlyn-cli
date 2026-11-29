@@ -4,6 +4,7 @@ A lane's process holds an exclusive lock on <output>/driver-<lane>.lock for its 
 lane never runs twice. A STOP that is not redispatched sets the harm latch, which stops both lanes; a lane with a cell
 running lets it finish. So does stop(), and any other exception that ends a lane (an operator's interrupt aside): the
 latch carries its text, so the other lane stops dispatching too."""
+from contextlib import ExitStack
 import datetime
 import fcntl
 import hashlib
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -115,54 +117,87 @@ def usage_row(rows, field, value, description):
     return matches[0]
 
 
-def codex_window_hold(runtime):
-    """Read only the Devlyn usage evidence for the login the cell copies. Return a safe hold reason or None."""
+def pool_login(auth, home):
+    """Open the registered regular file without following a link in any path component."""
+    path = Path(auth) if isinstance(auth, str) else None
+    if (path is None or path.name != 'auth.json' or '..' in path.parts
+            or path.parent.parent != home / '.devlyn/cli-accounts/codex'):
+        raise ValueError('codex_auth must name the registered pool auth.json')
+    # Keep each directory open while opening its child, including across a concurrent rename.
+    try:
+        with ExitStack() as stack:
+            parent = None
+            for part in path.parent.parts:
+                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, parent)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError('codex_auth must name a regular file')
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                return stream.read(), 'accountRef', 'codex:' + path.parent.name
+    except (OSError, ValueError):
+        raise ValueError('registered codex_auth missing, linked or unreadable') from None
+
+
+def approved_codex_login(runtime):
+    """Return the bytes covered by one passing usage reading, or raise a safe hold reason."""
     home = Path.home()
-    if 'codex_auth' not in runtime:
-        return 'Codex login selection missing: codex_auth'
-    auth = runtime['codex_auth']
-    if auth is None:
+    if not isinstance(runtime, dict) or 'codex_auth' not in runtime:
+        raise ValueError('Codex login selection missing: codex_auth')
+    if runtime['codex_auth'] is None:
         try:
-            field, value = 'credentialSha256', digest(home / '.codex/auth.json')
+            data = (home / '.codex/auth.json').read_bytes()
         except OSError:
-            return 'Codex host auth.json missing or unreadable'
+            raise ValueError('Codex host auth.json missing or unreadable') from None
+        field, value = 'credentialSha256', hashlib.sha256(data).hexdigest()
     else:
-        path = Path(auth) if isinstance(auth, str) else None
-        if path is None or not path.is_absolute() or path.name != 'auth.json':
-            return 'codex_auth must name an absolute auth.json'
-        if not path.is_file():
-            return 'codex_auth file missing or unreadable'
-        field, value = 'accountRef', 'codex:' + path.parent.name
+        data, field, value = pool_login(runtime['codex_auth'], home)
     try:
         usage = json.loads((home / '.devlyn/cli-usage.json').read_bytes())
     except (OSError, ValueError, RecursionError):
-        return 'Codex usage file missing or unreadable'
+        raise ValueError('Codex usage file missing or unreadable') from None
     if not isinstance(usage, dict):
-        return 'Codex usage file unreadable: expected an object'
-    try:
-        cli = usage_row(usage.get('clis'), 'cli', 'codex', 'Codex CLI usage entry')
-        account = usage_row(cli.get('accounts'), field, value, 'Codex usage account by ' + field)
-        if account.get('status') != 'live':
-            return 'Codex usage status missing or not live'
-        week = usage_row(account.get('windows'), 'kind', '7d', 'Codex 7d window')
-    except ValueError as exc:
-        return str(exc)
+        raise ValueError('Codex usage file unreadable: expected an object')
+    cli = usage_row(usage.get('clis'), 'cli', 'codex', 'Codex CLI usage entry')
+    account = usage_row(cli.get('accounts'), field, value, 'Codex usage account by ' + field)
+    if (field == 'accountRef' and 'credentialSha256' in account
+            and account['credentialSha256'] != hashlib.sha256(data).hexdigest()):
+        raise ValueError('Codex usage credential digest mismatch')
+    if account.get('status') != 'live':
+        raise ValueError('Codex usage status missing or not live')
+    week = usage_row(account.get('windows'), 'kind', '7d', 'Codex 7d window')
     now = datetime.datetime.now(datetime.timezone.utc)
     for key, record in (('writtenAt', usage), ('fetchedAt', account)):
         try:
             age = (now - datetime.datetime.fromisoformat(record.get(key))).total_seconds()
         except (TypeError, ValueError, OverflowError):
-            return f'Codex usage {key} missing or unreadable'
+            raise ValueError(f'Codex usage {key} missing or unreadable')
         if age < 0:
-            return f'Codex usage {key} in the future'
+            raise ValueError(f'Codex usage {key} in the future')
         if age > 15 * 60:
-            return f'Codex usage {key} older than 15 minutes'
+            raise ValueError(f'Codex usage {key} older than 15 minutes')
     used = week.get('usedFraction')
     if type(used) not in (int, float) or not 0 <= used <= 1:
-        return 'Codex 7d usedFraction missing or invalid'
+        raise ValueError('Codex 7d usedFraction missing or invalid')
     if used >= 0.95:
-        return 'Codex 7d window at or above 95%'
+        raise ValueError('Codex 7d window at or above 95%')
+    return data
+
+
+def codex_window_hold(runtime):
+    """Read-only operator check. Expose only the hold reason."""
+    try:
+        approved_codex_login(runtime)
+    except ValueError as exc:
+        return str(exc)
     return None
+
+
+def permits_clearance(name, sha, amendment):
+    """clear_latch records the resolved absolute path. Only the measured c095 digest restricts that path."""
+    return ((name, sha) != (AMENDED_SLOT, AMENDED_ACCOUNT_STOP)
+            or amendment == str(HERE / 'amendment-2.md'))
 
 
 def docker_fault(verdict):
@@ -228,6 +263,7 @@ class Driver:
             self.slots = [row for row in slots if self.lane in (None, row[3])]
             self.caps = self.runtime['caps']
             self.approved_account = None
+            self.approved_codex = None
             if self.caps != {'seven_day': 95, 'five_hour': 95}:
                 raise ValueError('registration caps must be seven_day=95 and five_hour=95')
             self.state.setdefault('split_wait', {})
@@ -269,6 +305,8 @@ class Driver:
         if self.verdict_sha(latch['cell']) != latch['verdict_sha256']:  # a lane's own end latches with no verdict
             raise ValueError('latched verdict changed before amendment')
         cleared = dict(cell=latch['cell'], amendment=str(Path(amendment).resolve()), verdict_sha256=latch['verdict_sha256'])
+        if not permits_clearance(latch['cell'], latch['verdict_sha256'], cleared['amendment']):
+            raise ValueError('the measured c095 account fault requires the 0267 amendment-2.md')
         self.state.setdefault('cleared_latches', []).append(cleared)
         del self.state['harm_latch']
         self.event('latch_cleared', **cleared)
@@ -330,7 +368,8 @@ class Driver:
 
     def cleared_amendment(self, name, sha):
         return next((item for item in reversed(self.state.get('cleared_latches', ())) if item.get('amendment')
-                     and sha and item.get('cell') == name and item.get('verdict_sha256') == sha), None)
+                     and sha and item.get('cell') == name and item.get('verdict_sha256') == sha
+                     and permits_clearance(name, sha, item['amendment'])), None)
 
     def amended_retry_archived(self, name):
         """The ordinary archive is the durable receipt that c095 has spent its one amended redispatch."""
@@ -344,6 +383,7 @@ class Driver:
             return
         sha = self.verdict_sha(name)
         if sha and sha != archived_sha and any(item['cell'] == name and item['verdict_sha256'] == sha
+                                               and permits_clearance(name, sha, item.get('amendment'))
                                                for item in self.state.get('cleared_latches', ())):
             return
         self.state['harm_latch'] = dict(cell=name, reason=reason, verdict_sha256=sha)
@@ -435,6 +475,7 @@ class Driver:
 
     def ready(self, min_token_seconds=cell.MIN_TOKEN_SECONDS, slot=None, previous=None):
         self.approved_account = None
+        self.approved_codex = None
         free = shutil.disk_usage(self.output).free
         if free < cell.HEADROOM_BYTES:
             self.event('hold', reason=f'output volume has {free} bytes free, below {cell.HEADROOM_BYTES}')
@@ -458,9 +499,15 @@ class Driver:
                 return False
         if not self.image() or not self.cell_disk():  # local holds first: the usage endpoint is read once per dispatch
             return False
-        hold = codex_window_hold(self.runtime)
-        if hold:
-            self.event('hold', reason=hold)
+        try:
+            current_runtime = json.loads(self.runtime_path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            self.event('hold', reason='Codex login selection unreadable: runtime file')
+            return False
+        try:
+            codex = approved_codex_login(current_runtime)
+        except ValueError as exc:
+            self.event('hold', reason=str(exc))
             return False
         try:
             windows = counted(cell.claude_limits(self.runtime, snapshot['access_token']))
@@ -493,6 +540,7 @@ class Driver:
             self.event('hold', reason='Claude window near exhaustion', windows=windows, caps=self.caps)
             return False
         self.approved_account = snapshot['account'].copy()
+        self.approved_codex = codex
         return True
 
     def verdict(self, name):
@@ -606,6 +654,7 @@ class Driver:
             amendment = self.identity_amendment(name, verdict)
             if reason.startswith(REGRADE) or amendment:
                 rc = cell.regrade(self.runtime_path, name, expected_account=self.approved_account,
+                                  codex_auth_bytes=self.approved_codex,
                                   **({'amendment': amendment} if amendment else {}))
                 self.event('regrade', cell=name, rc=rc)
                 if amendment and rc == 2 and self.verdict_sha(name) == amendment['verdict_sha256']:
@@ -631,7 +680,8 @@ class Driver:
             self.state['first_smoke_dispatch'] = first
             self.state['registered_caps'] = self.caps.copy()
             self.event('first_smoke_dispatch', cell=name, started_at=first)
-        rc = cell.run(self.runtime_path, name, task, arm, config, expected_account=self.approved_account)
+        rc = cell.run(self.runtime_path, name, task, arm, config, expected_account=self.approved_account,
+                      codex_auth_bytes=self.approved_codex)
         finished = self.verdict(name)
         self.event('run', cell=name, rc=rc)
         if task == 'SMOKE':

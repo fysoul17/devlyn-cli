@@ -68,15 +68,17 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def codex_login(runtime):
-    """The Codex login the runtime names (`codex_auth`, an absolute path to an auth.json), else the host default:
+def codex_login(runtime, codex_auth_bytes=None):
+    """The bytes the driver approved, or, for standalone callers, the runtime's named login or host default:
     (its bytes, the fingerprint of its account or None, None), or (None, None, why it is blocked). Of its fields only
     last_refresh and tokens.account_id are read; the rest are secrets and are never parsed out, logged or returned.
     Blocked while last_refresh is missing, unreadable, more than five minutes in the future or seven days old."""
     which = 'codex_auth' if runtime.get('codex_auth') else 'host default'
-    source = Path(runtime.get('codex_auth') or Path.home() / '.codex/auth.json')
     try:
-        data = source.read_bytes()
+        # Driver calls supply the exact bytes admitted at readiness for both owner and assessor copies.
+        data = codex_auth_bytes
+        if data is None:
+            data = Path(runtime.get('codex_auth') or Path.home() / '.codex/auth.json').read_bytes()
         login = json.loads(data)
     except OSError as exc:
         return None, None, f'Codex login ({which}) unreadable: {exc.strerror}'
@@ -101,7 +103,7 @@ def codex_login(runtime):
     return data, base.fingerprint(account) if isinstance(account, str) and account else None, None
 
 
-def snapshot_auth(runtime):
+def snapshot_auth(runtime, codex_auth_bytes=None):
     """Fresh host logins before each cell, so no copied token needs refreshing mid-cell."""
     raw = subprocess.run(['security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
                          capture_output=True, text=True, check=True).stdout
@@ -109,7 +111,7 @@ def snapshot_auth(runtime):
     remaining = oauth['expiresAt'] / 1000 - time.time()
     if remaining < MIN_TOKEN_SECONDS:
         return None, f'Claude login token expires in {int(remaining)}s; refresh the host login first'
-    codex, codex_account, blocked = codex_login(runtime)
+    codex, codex_account, blocked = codex_login(runtime, codex_auth_bytes)
     if blocked:
         return None, blocked
     auth = Path(runtime['auth'])
@@ -148,14 +150,14 @@ def claude_limits(runtime, access_token):
             for name, value in windows.items() if isinstance(value, dict) and isinstance(value.get('utilization'), (int, float))}
 
 
-def preflight(runtime, expected_account=None):
+def preflight(runtime, expected_account=None, codex_auth_bytes=None):
     """Disk floor, fresh credential copies and the dispatching account. The usage windows are not read here: the
     driver's ready() read them seconds before (one read per cell)."""
     free = shutil.disk_usage(runtime['output']).free
     if free < HEADROOM_BYTES:
         return None, f'output volume has {free} bytes free, below {HEADROOM_BYTES}'
     try:
-        identity, blocked = snapshot_auth(runtime)
+        identity, blocked = snapshot_auth(runtime, codex_auth_bytes)
     except OSError as exc:
         return None, f'Claude account check failed: {exc}'
     if blocked:
@@ -174,7 +176,7 @@ def image_identity(runtime):
     return actual == runtime['image']
 
 
-def assessment_snapshot(runtime):
+def assessment_snapshot(runtime, codex_auth_bytes=None):
     """Fresh 1,500-second assessor credential from the current host login, and a fresh copy of the Codex login under
     the same renewal guard as a cell's (a regrade can come long after its cell's copy was taken)."""
     raw = subprocess.run(['security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
@@ -183,7 +185,7 @@ def assessment_snapshot(runtime):
     remaining = oauth['expiresAt'] / 1000 - time.time()
     if remaining < 1500:
         return None, f'token expires in {int(remaining)}s'
-    codex, codex_account, blocked = codex_login(runtime)
+    codex, codex_account, blocked = codex_login(runtime, codex_auth_bytes)
     if blocked:
         return None, blocked
     request = urllib.request.Request('https://api.anthropic.com/api/oauth/profile', headers={
@@ -284,7 +286,7 @@ def harness_unchanged(out, baseline):
             and digest(out / 'harness/caller.json') == baseline['caller_sha256'])
 
 
-def run(runtime_path, name, task, arm, config, *, expected_account=None):
+def run(runtime_path, name, task, arm, config, *, expected_account=None, codex_auth_bytes=None):
     if arm not in prepare.ARMS or config not in prepare.CONFIGS:
         raise ValueError('0267 requires arm A/B and config claude/codex')
     runtime = json.loads(Path(runtime_path).read_text())
@@ -308,7 +310,7 @@ def run(runtime_path, name, task, arm, config, *, expected_account=None):
         (Path(runtime['output']) / f'not-dispatched-{name}.json').write_text(json.dumps(
             dict(reason='image identity mismatch'), indent=2))
         return 3
-    venue, blocked = preflight(runtime, expected_account=expected_account)
+    venue, blocked = preflight(runtime, expected_account=expected_account, codex_auth_bytes=codex_auth_bytes)
     if blocked:  # not a verdict: the cell never ran and a resumed comparison must run it
         (Path(runtime['output']) / f'not-dispatched-{name}.json').write_text(json.dumps(dict(reason=blocked), indent=2))
         return 3
@@ -383,10 +385,10 @@ def run(runtime_path, name, task, arm, config, *, expected_account=None):
             if limits['execution'] else
             'model identity ' + owner['identity']['status'].lower()
             if owner['identity']['status'] in ('MISMATCH', 'UNVERIFIED', 'UNKNOWN') else None)
-    return finish(out, runtime, verdict_path, record, plan, stop)
+    return finish(out, runtime, verdict_path, record, plan, stop, codex_auth_bytes=codex_auth_bytes)
 
 
-def finish(out, runtime, verdict_path, record, plan, stop, *, expected_account=None):
+def finish(out, runtime, verdict_path, record, plan, stop, *, expected_account=None, codex_auth_bytes=None):
     """Post-identity grading, shared with the reread of a cleared identity STOP."""
     if not stop and record['task'] != 'SMOKE':  # SMOKE is asserted by instructions.py seal-forms
         try:
@@ -416,7 +418,8 @@ def finish(out, runtime, verdict_path, record, plan, stop, *, expected_account=N
             record['amendment_grading_sha256'] = amendment_grading_digests(out, runtime)
         except (OSError, ValueError, KeyError) as exc:
             return write_verdict(verdict_path, dict(record, status='STOP', reason=f'amendment evidence: {exc}'))
-    return write_graded(out, verdict_path, grade(out, runtime, record, checks, expected_account=expected_account))
+    return write_graded(out, verdict_path, grade(out, runtime, record, checks, expected_account=expected_account,
+                                                 codex_auth_bytes=codex_auth_bytes))
 
 
 def unchosen(out, record, exc):
@@ -448,14 +451,15 @@ def stop_evidence(out, record, proved=True):
     return dict(record, snapshot=selection, scope_violations=violations, changed=changed)
 
 
-def grade(out, runtime, record, checks, assessment_venue=None, *, expected_account=None):
+def grade(out, runtime, record, checks, assessment_venue=None, *, expected_account=None, codex_auth_bytes=None):
     """The assessors on the checked snapshot, then the arm's methodology record: the verdict record. An owner at the
     watchdog is PRODUCT_INCOMPLETE whatever its checks and assessors say (DESIGN "Details every count uses"). The scope
     result is recorded before any assessor runs, so an assessor STOP keeps it (DESIGN "Attempts")."""
     record.pop('assessor_account', None)
     record['scope_violations'] = checks['scope_violations']
     try:
-        fresh, blocked = assessment_snapshot(runtime) if assessment_venue is None else (assessment_venue, None)
+        fresh, blocked = (assessment_snapshot(runtime, codex_auth_bytes) if assessment_venue is None
+                          else (assessment_venue, None))
         if blocked:
             return dict(record, status='STOP', reason='assessment held: ' + blocked)
         if expected_account is not None and fresh['account'] != expected_account:
@@ -530,7 +534,7 @@ def amended_identity(out, record):
     return plan, cell_run.identity(out, plan)
 
 
-def regrade(runtime_path, name, *, expected_account=None, amendment=None):
+def regrade(runtime_path, name, *, expected_account=None, amendment=None, codex_auth_bytes=None):
     """Regrade an assessor STOP from full checks, or resume grading after a cleared identity STOP from raw evidence."""
     runtime = json.loads(Path(runtime_path).read_text())
     output = Path(runtime['output'])
@@ -560,7 +564,8 @@ def regrade(runtime_path, name, *, expected_account=None, amendment=None):
             return write_verdict(verdict_path, dict(record, reason=f'amendment evidence: {exc}'))
         # Replacing this verdict in place keeps one chargeable owner attempt. grade takes fresh credentials after checks.
         del record['status'], record['reason']
-        return finish(out, runtime, verdict_path, record, plan, None, expected_account=expected_account)
+        return finish(out, runtime, verdict_path, record, plan, None, expected_account=expected_account,
+                      codex_auth_bytes=codex_auth_bytes)
     if record.get('status') != 'STOP' or not str(record.get('reason')).startswith(('assessment failed', 'assessor produced', 'assessment held:')):
         raise SystemExit(f'{name}: only an assessor STOP is regraded')
     if 'amendment' in record:  # an assessor hold can resume the amended attempt on a later restart
@@ -574,7 +579,7 @@ def regrade(runtime_path, name, *, expected_account=None, amendment=None):
     else:
         seal = json.loads((out / 'seal.json').read_text())
     venue = seal['venue']
-    fresh, blocked = assessment_snapshot(runtime)
+    fresh, blocked = assessment_snapshot(runtime, codex_auth_bytes)
     if blocked:
         print(f'{name}: not regraded: {blocked}', file=sys.stderr)
         return 3
