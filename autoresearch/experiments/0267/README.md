@@ -24,6 +24,9 @@ From the reviewed worktree set `X=autoresearch/experiments/0267` and `R=~/.local
 16. **Docker + model** Claude lane, in its own terminal: `caffeinate -dimsu python3 $X/driver.py "$R/runtime-claude.json" $X/cells.tsv`
 17. **Docker + model** Codex lane, at the same time in another (after step 16 has ended when Q8's rule leaves under 1 GiB): `caffeinate -dimsu python3 $X/driver.py "$R/runtime-codex.json" $X/cells.tsv`
 18. **Docker** After a latch the orchestrator has resolved in an amendment file, set `AMENDMENT` to its path and `LANE` to claude or codex. Release the latch with `python3 $X/driver.py --clear-latch "$AMENDMENT" "$R/runtime-$LANE.json"`, then restart that lane. A lane that was killed inside a cell ran no cleanup: resolving its latch includes proving that cell's container and volume gone and removing `$R/scratch/credentials/<cell>` unread. After the last cell `$R/scratch/credentials` holds nothing
+
+    **Changing the Codex login (host).** Between cells, while both lanes are stopped, set `codex_auth` in all three files (`$R/runtime-smoke.json`, `$R/runtime-claude.json` and `$R/runtime-codex.json`) to the same absolute pool `auth.json` path, or JSON `null` for the host default. Verify the three values agree before restarting steps 16 and 17. For the measured c095 latch, clear the Codex lane with `$X/amendment-2.md` in step 18. Both lanes require a live Codex weekly reading at most 15 minutes old and below 95% used. Each verdict records its login fingerprint.
+
 19. **Docker** After the last cell, with no cell running, the D3 witnesses (steps 19-21 may run at once): `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all D3`
 20. **Docker** The D4 witnesses: `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all D4`
 21. **Docker** The F10 witnesses: `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all F10`

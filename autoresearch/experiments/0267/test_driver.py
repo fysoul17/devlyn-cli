@@ -16,6 +16,8 @@ import unittest
 from unittest import mock
 import urllib.error
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -37,11 +39,28 @@ WINDOWS = {name: {'used': 0, 'resets': '2026-11-12T00:00:00+00:00'} for name in 
 GIB = 2**30
 
 
+@pytest.fixture
+def codex_usage(host_logins_out_of_reach):
+    home = Path.home()  # conftest's per-test empty home
+    auth = home / '.codex/auth.json'
+    auth.parent.mkdir()
+    auth.write_bytes(b'fixture host login')
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    host_login = dict(accountRef='codex:active', credentialSha256=driver.digest(auth), status='live',
+                      fetchedAt=stamp, windows=[dict(kind='7d', usedFraction=.12)])
+    pool_login = dict(accountRef='codex:acct_fixture', status='live', fetchedAt=stamp,
+                      windows=[dict(kind='7d', usedFraction=.94)])
+    path = home / '.devlyn/cli-usage.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps(dict(writtenAt=stamp, clis=[dict(cli='codex', accounts=[host_login, pool_login])])))
+    return path
+
+
 def runtime(root, lane):
     """One lane's runtime file; every lane shares output, renewal lock and check lock (common brief)."""
     path = root / f'runtime-{lane or "smoke"}.json'
     path.write_text(json.dumps(dict(
-        output=str(root / 'output'), lane=lane, auth=str(root / f'auth-{lane or "smoke"}'),
+        output=str(root / 'output'), lane=lane, auth=str(root / f'auth-{lane or "smoke"}'), codex_auth=None,
         renewal_lock=str(root / 'renewal.lock'), check_lock=str(root / 'check.lock'),
         caps={'seven_day': 95, 'five_hour': 95}, image='sha256:test', image_tarball=str(root / 'image.tar'),
         renewal_command=['claude', '-p', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
@@ -62,13 +81,15 @@ def seal(root, status='PASS'):
     (root / 'instructions.seal.json').write_text(json.dumps({'qualification': {'status': status}}))
 
 
-def host(free=None):
-    """The local holds pass: host disk at the floor exactly, the image present and the cell disk check passing."""
+def host(free=None, *, check_codex=False):
+    """The disk and image guards pass. Only Codex readiness tests read the fixture usage file."""
     stack = contextlib.ExitStack()
     stack.enter_context(mock.patch.object(driver.shutil, 'disk_usage', return_value=mock.Mock(
         free=driver.cell.HEADROOM_BYTES if free is None else free)))
     stack.enter_context(mock.patch.object(driver.Driver, 'image', return_value=True))
     stack.enter_context(mock.patch.object(driver.Driver, 'cell_disk', return_value=True))
+    if not check_codex:
+        stack.enter_context(mock.patch.object(driver, 'codex_window_hold', return_value=None))
     return stack
 
 
@@ -107,6 +128,160 @@ def cells(output, outcomes):
         (output / f'verdict-{name}.json').write_text(json.dumps(dict(verdict, cell=name)))
         return 2 if verdict['status'] == 'STOP' else 0
     return run, called
+
+
+@pytest.mark.parametrize(('lane_name', 'used', 'ready'), [
+    ('claude', .9499, True), ('claude', .95, False), ('codex', .95, False), ('codex', 1, False)])
+def test_codex_weekly_cap_in_readiness(tmp_path, codex_usage, lane_name, used, ready):
+    d = lane(tmp_path, lane_name)
+    auth = tmp_path / 'acct_fixture/auth.json'
+    auth.parent.mkdir()
+    auth.touch()
+    d.runtime['codex_auth'] = str(auth)
+    board = json.loads(codex_usage.read_text())
+    board['clis'][0]['accounts'][1]['windows'][0]['usedFraction'] = used
+    codex_usage.write_text(json.dumps(board))
+    with mock.patch.object(driver, 'credential', return_value=snapshot(20000)), host(check_codex=True), \
+            mock.patch.object(driver.cell, 'claude_limits', return_value=WINDOWS) as claude:
+        assert d.ready() is ready
+        assert claude.call_count == int(ready)
+    if not ready:
+        event = events(tmp_path, lane_name)[-1]
+        assert (event['event'], event['reason']) == ('hold', 'Codex 7d window at or above 95%')
+        assert 'harm_latch' not in d.state and not list(d.output.glob('verdict-*.json'))
+    d.lock.close()
+
+
+@pytest.mark.parametrize(('changes', 'reason'), [
+    (dict(status='cached', windows=[]), 'not live'), (dict(windows=[]), '7d window'),
+    (dict(windows=[dict(kind='7d', usedFraction=.1)] * 2), 'ambiguous'),
+    (dict(windows=[dict(kind='7d', usedFraction=False)]), 'usedFraction'),
+    (dict(fetchedAt='2000-01-01T00:00:00Z'), 'older than 15 minutes'),
+    (dict(fetchedAt=None), 'fetchedAt'), (dict(fetchedAt='invalid'), 'fetchedAt'),
+    (dict(fetchedAt='2100-01-01T00:00:00Z'), 'future')])
+def test_codex_unusable_account_reading_holds(codex_usage, changes, reason):
+    board = json.loads(codex_usage.read_text())
+    board['clis'][0]['accounts'][0].update(changes)
+    codex_usage.write_text(json.dumps(board))
+    assert reason in driver.codex_window_hold({'codex_auth': None})
+
+
+def test_codex_reading_valid_through_fifteen_minutes(codex_usage):
+    board = json.loads(codex_usage.read_text())
+    fetched = datetime.datetime.fromisoformat(board['clis'][0]['accounts'][0]['fetchedAt'])
+    with mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock:
+        clock.now.return_value = fetched + datetime.timedelta(minutes=15)
+        assert driver.codex_window_hold({'codex_auth': None}) is None
+        clock.now.return_value += datetime.timedelta(microseconds=1)
+        assert 'older than 15 minutes' in driver.codex_window_hold({'codex_auth': None})
+
+
+def test_codex_usage_needs_fresh_file_and_unique_account(codex_usage):
+    board = json.loads(codex_usage.read_text())
+    accounts = board['clis'][0]['accounts']
+    for entries, reason in (([], 'missing'), (accounts * 2, 'ambiguous')):
+        board['clis'][0]['accounts'] = entries
+        codex_usage.write_text(json.dumps(board))
+        assert 'credentialSha256 ' + reason in driver.codex_window_hold({'codex_auth': None})
+    board['clis'][0]['accounts'] = accounts
+    board['writtenAt'] = '2000-01-01T00:00:00Z'
+    codex_usage.write_text(json.dumps(board))
+    assert 'writtenAt' in driver.codex_window_hold({'codex_auth': None})
+    board['clis'] = []
+    codex_usage.write_text(json.dumps(board))
+    assert 'CLI usage entry missing' in driver.codex_window_hold({'codex_auth': None})
+
+
+def test_codex_unreadable_or_absent_usage_file_holds(codex_usage):
+    codex_usage.write_text('{')
+    assert 'usage file' in driver.codex_window_hold({'codex_auth': None})
+    codex_usage.unlink()
+    assert 'usage file' in driver.codex_window_hold({'codex_auth': None})
+    codex_usage.mkdir()
+    assert 'usage file' in driver.codex_window_hold({'codex_auth': None})
+
+
+def test_host_default_uses_credential_digest_and_rereads_after_switch(codex_usage):
+    board = json.loads(codex_usage.read_text())
+    active, other = board['clis'][0]['accounts']
+    active['windows'][0]['usedFraction'] = 1
+    codex_usage.write_text(json.dumps(board))
+    assert 'at or above 95%' in driver.codex_window_hold({'codex_auth': None})
+    auth = Path.home() / '.codex/auth.json'
+    auth.unlink()
+    assert 'host auth.json' in driver.codex_window_hold({'codex_auth': None})
+    auth.write_bytes(b'new host login')
+    assert 'credentialSha256 missing' in driver.codex_window_hold({'codex_auth': None})
+    other['credentialSha256'] = driver.digest(auth)
+    codex_usage.write_text(json.dumps(board))
+    assert driver.codex_window_hold({'codex_auth': None}) is None
+
+
+@pytest.mark.parametrize('reason', ['assessment held: account limit', 'model identity mismatch'])
+def test_codex_hold_preserves_assessment(tmp_path, codex_usage, reason):
+    slot = row('c021-')
+    d = lane(tmp_path, 'claude', [slot])
+    verdict = d.output / f'verdict-{slot[0]}.json'
+    verdict.write_text(json.dumps(dict(status='STOP', reason=reason)))
+    if reason == 'model identity mismatch':
+        d.latch(slot[0], reason)
+        d.clear_latch(HERE / 'amendment-1.md')
+    sha = driver.digest(verdict)
+    codex_usage.unlink()
+    with host(check_codex=True), mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
+            mock.patch.object(driver.cell, 'regrade') as regrade, \
+            mock.patch.object(driver.time, 'sleep', side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        d.run()
+    regrade.assert_not_called()
+    assert d.state['current']['event'] == 'hold' and 'usage file' in d.state['current']['reason']
+    assert driver.digest(verdict) == sha and 'harm_latch' not in d.state
+    d.lock.close()
+
+
+@pytest.mark.parametrize('next_stop', [ACCOUNT, MEMORY, dict(status='STOP', reason='assessment held: limit')])
+def test_exact_c095_clearance_spent_on_one_dispatch(tmp_path, monkeypatch, next_stop):
+    slot = row('c095-')
+    name = slot[0]
+    seal(tmp_path)
+    d = lane(tmp_path, 'codex', [slot])
+    path = d.output / f'verdict-{name}.json'
+    (d.output / name).mkdir()
+    for number, old in enumerate((LAUNCH, ACCOUNT), 1):
+        (d.output / f'verdict-{name}.stop-{number}.json').write_text(json.dumps(old))
+    # A reduced verdict stands in for the measured bytes. Pin its SHA before testing the real clear and archive.
+    path.write_text(json.dumps(dict(ACCOUNT, cell=name)))
+    sha = driver.digest(path)
+    monkeypatch.setattr(driver, 'AMENDED_ACCOUNT_STOP', sha)
+    d.latch(name, 'STOP ' + ACCOUNT['reason'])
+    with pytest.raises(driver.Stopped, match='harm latch'):
+        d.run()
+    assert not d.redispatch(name, ACCOUNT)
+    d.clear_latch(HERE / 'amendment-2.md')
+    entry, = d.state['cleared_latches']
+    for wrong in (dict(entry, cell='other'), dict(entry, verdict_sha256='old'), dict(entry, amendment='')):
+        d.state['cleared_latches'] = [wrong]
+        assert not d.redispatch(name, ACCOUNT)
+    d.state['cleared_latches'] = [entry]
+    assert not d.redispatch(name, LAUNCH)
+    path.write_text(json.dumps(dict(ACCOUNT, cell=name, changed=True)))
+    d.state['cleared_latches'] = [dict(entry, verdict_sha256=driver.digest(path))]
+    assert not d.redispatch(name, ACCOUNT)  # even a clearance of different bytes is outside this amendment
+    path.write_text(json.dumps(dict(ACCOUNT, cell=name)))
+    d.lock.close()
+    d = lane(tmp_path, 'codex', [slot])  # reload the original persisted clearance
+    run, called = cells(d.output, {name: [next_stop]})
+    with mock.patch.object(d, 'ready', return_value=True), mock.patch.object(driver.cell, 'run', side_effect=run), \
+            mock.patch.object(driver.time, 'sleep', side_effect=AssertionError('STOP must latch before waiting')), \
+            pytest.raises(driver.Stopped):
+        d.run()
+    assert called == [name]
+    assert driver.digest(d.output / f'verdict-{name}.stop-3.json') == sha
+    assert (d.output / f'{name}.stop-3').is_dir()
+    assert not d.redispatch(name, d.verdict(name))
+    assert d.state['harm_latch'] == dict(cell=name, reason='STOP ' + next_stop['reason'], verdict_sha256=driver.digest(path))
+    with pytest.raises(driver.Stopped, match='harm latch in lane codex'):
+        lane(tmp_path, 'claude').assert_active()
+    d.lock.close()
 
 
 class Schedule(unittest.TestCase):
@@ -447,6 +622,7 @@ class Guards(unittest.TestCase):
                     with mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
                             mock.patch.object(driver.cell, 'claude_limits', return_value=WINDOWS) as limits, \
                             mock.patch.object(driver.Driver, 'image', return_value=True), \
+                            mock.patch.object(driver, 'codex_window_hold', return_value=None), \
                             mock.patch.object(driver.shutil, 'disk_usage', return_value=mock.Mock(free=20 * GIB)), \
                             mock.patch.object(driver.subprocess, 'run', docker):
                         d = lane(root, 'codex')

@@ -35,6 +35,8 @@ REGRADE = ('assessment failed', 'assessor produced', 'assessment held:')
 LAUNCH_FAULT, MEMORY_KILL = 'B launch fault: ', 'memory kill: '
 ACCOUNT_FAULT = 'shared account fault during execution: '  # a Codex refresh_token_reused among them (quota.py)
 ONCE = (LAUNCH_FAULT, MEMORY_KILL, ACCOUNT_FAULT)  # redispatched once per slot; a repeat on the slot stays a STOP
+AMENDED_SLOT = 'c095-F10-codex-B-r4'
+AMENDED_ACCOUNT_STOP = 'c927e9df87a05c6807d2d32960ebd4304cc5a38d187292af8937af48d96cfcb9'
 GIB = 2**30
 # 4.3.36's delivery helper measures its target with shutil.disk_usage and refuses below max(10 GiB, 2% of the total).
 DISK_PROBE = "import json, shutil; print(json.dumps({p: shutil.disk_usage(p)._asdict() for p in ('/cell', '/tmp')}))"
@@ -100,6 +102,67 @@ def exceeded(windows, caps):
     """The counted windows at or above their cap, with their resets; a weekly limit takes the seven-day cap."""
     return {name: value['resets'] for name, value in windows.items()
             if value['used'] >= caps.get(name, caps['seven_day'])}
+
+
+def usage_row(rows, field, value, description):
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(f'{description} list missing or unreadable')
+    matches = [row for row in rows if row.get(field) == value]
+    if not matches:
+        raise ValueError(f'{description} missing')
+    if len(matches) > 1:
+        raise ValueError(f'{description} ambiguous')
+    return matches[0]
+
+
+def codex_window_hold(runtime):
+    """Read only the Devlyn usage evidence for the login the cell copies. Return a safe hold reason or None."""
+    home = Path.home()
+    if 'codex_auth' not in runtime:
+        return 'Codex login selection missing: codex_auth'
+    auth = runtime['codex_auth']
+    if auth is None:
+        try:
+            field, value = 'credentialSha256', digest(home / '.codex/auth.json')
+        except OSError:
+            return 'Codex host auth.json missing or unreadable'
+    else:
+        path = Path(auth) if isinstance(auth, str) else None
+        if path is None or not path.is_absolute() or path.name != 'auth.json':
+            return 'codex_auth must name an absolute auth.json'
+        if not path.is_file():
+            return 'codex_auth file missing or unreadable'
+        field, value = 'accountRef', 'codex:' + path.parent.name
+    try:
+        usage = json.loads((home / '.devlyn/cli-usage.json').read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return 'Codex usage file missing or unreadable'
+    if not isinstance(usage, dict):
+        return 'Codex usage file unreadable: expected an object'
+    try:
+        cli = usage_row(usage.get('clis'), 'cli', 'codex', 'Codex CLI usage entry')
+        account = usage_row(cli.get('accounts'), field, value, 'Codex usage account by ' + field)
+        if account.get('status') != 'live':
+            return 'Codex usage status missing or not live'
+        week = usage_row(account.get('windows'), 'kind', '7d', 'Codex 7d window')
+    except ValueError as exc:
+        return str(exc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for key, record in (('writtenAt', usage), ('fetchedAt', account)):
+        try:
+            age = (now - datetime.datetime.fromisoformat(record.get(key))).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return f'Codex usage {key} missing or unreadable'
+        if age < 0:
+            return f'Codex usage {key} in the future'
+        if age > 15 * 60:
+            return f'Codex usage {key} older than 15 minutes'
+    used = week.get('usedFraction')
+    if type(used) not in (int, float) or not 0 <= used <= 1:
+        return 'Codex 7d usedFraction missing or invalid'
+    if used >= 0.95:
+        return 'Codex 7d window at or above 95%'
+    return None
 
 
 def docker_fault(verdict):
@@ -241,6 +304,10 @@ class Driver:
         if identity == 'MISMATCH' or (
                 (identity == 'UNVERIFIED' or (identity == 'UNKNOWN' and launched)) and not explained):
             reason = f'identity {identity}'
+        elif verdict.get('status') == 'STOP' and self.amended_retry_archived(name):
+            # Even byte-identical STOPs belong to different attempts once the cleared verdict is archived.
+            self.latch(name, f'STOP {verdict.get("reason", "")}', archived_sha=AMENDED_ACCOUNT_STOP)
+            return
         elif verdict.get('status') != 'STOP':
             if not isinstance(verdict.get('scope_violations'), list) or verdict['scope_violations']:
                 reason = 'scope_violations missing or non-empty'
@@ -259,18 +326,25 @@ class Driver:
     def identity_amendment(self, name, verdict):
         if not verdict or verdict.get('status') != 'STOP' or verdict.get('reason') != 'model identity mismatch':
             return None
-        sha = self.verdict_sha(name)
-        return next((item for item in reversed(self.state.get('cleared_latches', ())) if item.get('amendment')
-                     and item['cell'] == name and item['verdict_sha256'] == sha), None)
+        return self.cleared_amendment(name, self.verdict_sha(name))
 
-    def latch(self, name, reason):
+    def cleared_amendment(self, name, sha):
+        return next((item for item in reversed(self.state.get('cleared_latches', ())) if item.get('amendment')
+                     and sha and item.get('cell') == name and item.get('verdict_sha256') == sha), None)
+
+    def amended_retry_archived(self, name):
+        """The ordinary archive is the durable receipt that c095 has spent its one amended redispatch."""
+        return (name == AMENDED_SLOT and self.cleared_amendment(name, AMENDED_ACCOUNT_STOP)
+                and any(digest(path) == AMENDED_ACCOUNT_STOP for path in self.output.glob(f'verdict-{name}.stop-*.json')))
+
+    def latch(self, name, reason, *, archived_sha=None):
         """Set the harm latch for a slot's verdict (name), or with no slot for the lane's own end. A verdict whose latch
         an amendment cleared is not latched again; nothing else is exempt."""
         if self.state.get('harm_latch'):
             return
         sha = self.verdict_sha(name)
-        if sha and any(item['cell'] == name and item['verdict_sha256'] == sha
-                       for item in self.state.get('cleared_latches', ())):
+        if sha and sha != archived_sha and any(item['cell'] == name and item['verdict_sha256'] == sha
+                                               for item in self.state.get('cleared_latches', ())):
             return
         self.state['harm_latch'] = dict(cell=name, reason=reason, verdict_sha256=sha)
         self.event('harm_latch', cell=name, reason=reason)
@@ -384,6 +458,10 @@ class Driver:
                 return False
         if not self.image() or not self.cell_disk():  # local holds first: the usage endpoint is read once per dispatch
             return False
+        hold = codex_window_hold(self.runtime)
+        if hold:
+            self.event('hold', reason=hold)
+            return False
         try:
             windows = counted(cell.claude_limits(self.runtime, snapshot['access_token']))
         except (OSError, ValueError, KeyError) as exc:
@@ -427,6 +505,11 @@ class Driver:
         it, stays a STOP, which the caller latches for both lanes. The repeat is read from the slot's archive, so it
         is a STOP at a restart too."""
         reason = str(verdict.get('reason', ''))
+        if self.amended_retry_archived(name):
+            return False
+        if (name == AMENDED_SLOT and reason.startswith(ACCOUNT_FAULT) and verdict.get('status') == 'STOP'
+                and self.verdict_sha(name) == AMENDED_ACCOUNT_STOP and self.cleared_amendment(name, AMENDED_ACCOUNT_STOP)):
+            return True
         kind = next((prefix for prefix in ONCE if reason.startswith(prefix)), None)
         if kind and any(str(json.loads(path.read_text()).get('reason', '')).startswith(kind)
                         for path in self.output.glob(f'verdict-{name}.stop-*.json')):

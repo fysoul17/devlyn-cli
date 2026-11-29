@@ -403,6 +403,14 @@ def fake_docker(args):
 
 
 def fake_security(args):
+    # Refresh the fake app's usage reading when the rehearsal snapshots its host logins.
+    home = state() / 'home'
+    stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    account = dict(credentialSha256=hashlib.sha256((home / '.codex/auth.json').read_bytes()).hexdigest(),
+                   accountRef='codex:active', fetchedAt=stamp, status='live', windows=[dict(kind='7d', usedFraction=.2)])
+    temp = home / '.devlyn' / f'usage-{os.getpid()}'
+    temp.write_text(json.dumps(dict(writtenAt=stamp, clis=[dict(cli='codex', accounts=[account])])))
+    temp.replace(home / '.devlyn/cli-usage.json')
     sys.stdout.write((state() / 'keychain.json').read_text())
     return 0
 
@@ -529,7 +537,7 @@ class Rehearsal(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='rehearsal-0267-')
         self.root = Path(self.temp.name) / 'live'
         self.fake = Path(self.temp.name) / 'fake'
-        for folder in ('bin', 'containers', 'home/.codex'):
+        for folder in ('bin', 'containers', 'home/.codex', 'home/.devlyn'):
             (self.fake / folder).mkdir(parents=True)
         for name in ('docker', 'security', 'claude'):
             path = self.fake / 'bin' / name
@@ -680,7 +688,7 @@ class Rehearsal(unittest.TestCase):
                           for r in self.slice}, {r[0]: True for r in self.slice})
 
         # The launch fault was archived and redispatched without a latch; the 429 was a hold, never a verdict; the
-        # disk reading held one dispatch; a codex cell needs no Codex window evidence; a usage read without the
+        # disk reading held one dispatch; the Codex weekly reading is live and below its cap; a Claude read without the
         # five-hour window dispatches (every read here lacks it), one without the seven-day window holds (a weekly
         # model limit does not stand in for it); the account's entries that are no window (extra usage at its cap)
         # hold nothing.
