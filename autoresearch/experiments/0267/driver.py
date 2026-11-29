@@ -256,6 +256,13 @@ class Driver:
         path = self.output / f'verdict-{name}.json'
         return digest(path) if name and path.is_file() else None
 
+    def identity_amendment(self, name, verdict):
+        if not verdict or verdict.get('status') != 'STOP' or verdict.get('reason') != 'model identity mismatch':
+            return None
+        sha = self.verdict_sha(name)
+        return next((item for item in reversed(self.state.get('cleared_latches', ())) if item.get('amendment')
+                     and item['cell'] == name and item['verdict_sha256'] == sha), None)
+
     def latch(self, name, reason):
         """Set the harm latch for a slot's verdict (name), or with no slot for the lane's own end. A verdict whose latch
         an amendment cleared is not latched again; nothing else is exempt."""
@@ -513,9 +520,13 @@ class Driver:
                 self.event('skip_finished', cell=name)
                 return True
             reason = verdict.get('reason', '')
-            if reason.startswith(REGRADE):
-                rc = cell.regrade(self.runtime_path, name, expected_account=self.approved_account)
+            amendment = self.identity_amendment(name, verdict)
+            if reason.startswith(REGRADE) or amendment:
+                rc = cell.regrade(self.runtime_path, name, expected_account=self.approved_account,
+                                  **({'amendment': amendment} if amendment else {}))
                 self.event('regrade', cell=name, rc=rc)
+                if amendment and rc == 2 and self.verdict_sha(name) == amendment['verdict_sha256']:
+                    self.stop(f'{name}: amended verdict could not be written')
                 self.latch_for(name, self.verdict(name))
                 self.assert_active()
                 self.terminal(name, rc)
@@ -577,15 +588,17 @@ class Driver:
                     self.event('skip_finished', cell=name)
                     i += 1
                     continue
-                if verdict:  # a STOP met at a restart (written, then the process died before its latch): one that is
-                    self.terminal(name, 2)  # neither regraded nor redispatched stops both lanes before any wait
+                amendment = self.identity_amendment(name, verdict)
+                if verdict:  # a terminal STOP met at a restart stops both lanes before any wait
+                    if not amendment:
+                        self.terminal(name, 2)
                 elif (self.output / name).exists():  # an attempt the lane was interrupted in: its container may still
                     reason = 'an attempt without a verdict (the lane was interrupted in it)'  # run, and prepare would
                     self.latch(name, reason)  # refuse its folder only after a readiness wait
                     raise Stopped(f'{name}: {reason}')
                 second = (i > 0 and self.slots[i - 1][1] == task and self.slots[i - 1][3] == config
                           and self.slots[i - 1][-1] == row[-1])
-                assessment = bool(verdict and str(verdict.get('reason', '')).startswith(REGRADE))
+                assessment = amendment or (verdict and str(verdict.get('reason', '')).startswith(REGRADE))
                 if not self.ready(1500 if assessment else cell.MIN_TOKEN_SECONDS,
                                   name if second else None, self.slots[i - 1][0] if second else None):
                     time.sleep(60)

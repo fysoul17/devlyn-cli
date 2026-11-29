@@ -21,5 +21,5 @@ def run(runtime_path, name, task, arm, config, *, expected_account=None):
     raise AssertionError('a driver test must fake the cell')
 
 
-def regrade(runtime_path, name, *, expected_account=None):
+def regrade(runtime_path, name, *, expected_account=None, amendment=None):
     raise AssertionError('a driver test must fake the regrade')

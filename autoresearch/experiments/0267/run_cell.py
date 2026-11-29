@@ -23,6 +23,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -198,6 +199,11 @@ def assessment_snapshot(runtime):
     return dict(account=account, token_seconds_left=int(remaining), codex_account=codex_account), None
 
 
+def evidence_files(out):
+    for name in ('run', 'cell', 'tmp', 'home'):
+        yield from sorted(p for p in (out / name).rglob('*') if p.is_file() and not p.is_symlink())
+
+
 def seal_after_teardown(out):
     """After verified teardown: make the cell directory owner-only (its own mode only, so product file modes stay
     as the run left them) and seal every raw evidence file by sha256. Returns (manifest digest, failures)."""
@@ -207,12 +213,11 @@ def seal_after_teardown(out):
         if out.stat().st_mode & 0o077:
             failures.append('cell directory is not owner-only')
         files = {}
-        for root in (out / name for name in ('run', 'cell', 'tmp', 'home')):
-            for path in sorted(p for p in root.rglob('*') if p.is_file() and not p.is_symlink()):
-                try:
-                    files[str(path.relative_to(out))] = digest(path)
-                except OSError as exc:
-                    failures.append(f'{path.relative_to(out)}: {exc}')
+        for path in evidence_files(out):
+            try:
+                files[str(path.relative_to(out))] = digest(path)
+            except OSError as exc:
+                failures.append(f'{path.relative_to(out)}: {exc}')
         (out / 'evidence.manifest.json').write_text(json.dumps(dict(files=files, failures=failures), indent=1, sort_keys=True))
         return digest(out / 'evidence.manifest.json'), failures
     except OSError as exc:
@@ -377,16 +382,24 @@ def run(runtime_path, name, task, arm, config, *, expected_account=None):
             if limits['execution'] else
             'model identity ' + owner['identity']['status'].lower()
             if owner['identity']['status'] in ('MISMATCH', 'UNVERIFIED', 'UNKNOWN') else None)
-    if not stop and task != 'SMOKE':  # SMOKE is asserted by `instructions.py seal-forms`, once its forms exist
+    return finish(out, runtime, verdict_path, record, plan, stop)
+
+
+def finish(out, runtime, verdict_path, record, plan, stop, *, expected_account=None):
+    """Post-identity grading, shared with the reread of a cleared identity STOP."""
+    if not stop and record['task'] != 'SMOKE':  # SMOKE is asserted by instructions.py seal-forms
         try:
-            assertion = instructions.check(out, plan, json.loads(instruction_seal.read_text()))
+            seal = json.loads((out.parent.parent / 'instructions.seal.json').read_text())
+            assertion = instructions.check(out, plan, seal, identity=record['identity'] if 'amendment' in record else None)
             if assertion:
                 stop = 'instruction assertion: ' + '; '.join(assertion)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             stop = f'instruction assertion: evidence unreadable: {exc}'
     if not stop:
         try:
-            record['snapshot'] = locate.locate(out)
+            if 'snapshot' not in record:  # an identity STOP already preserves the selected tree when possible
+                record['snapshot'] = locate.locate(out)
+                record.pop('scope_error', None)
             checks = checked(out, runtime)
         except locate.LocatorError as exc:
             stop, record = 'locator: ' + str(exc), unchosen(out, record, exc)
@@ -395,9 +408,9 @@ def run(runtime_path, name, task, arm, config, *, expected_account=None):
     if stop:
         record.update(status='STOP', reason=stop)
         if record['owner_ran'] and 'scope_violations' not in record:  # a locator STOP has its scope_error already
-            record = stop_evidence(out, record, proved=owner['teardown'] == 'CLEAN')
+            record = stop_evidence(out, record, proved=record['teardown'] == 'CLEAN')
         return write_verdict(verdict_path, record)
-    return write_graded(out, verdict_path, grade(out, runtime, record, checks))
+    return write_graded(out, verdict_path, grade(out, runtime, record, checks, expected_account=expected_account))
 
 
 def unchosen(out, record, exc):
@@ -429,7 +442,7 @@ def stop_evidence(out, record, proved=True):
     return dict(record, snapshot=selection, scope_violations=violations, changed=changed)
 
 
-def grade(out, runtime, record, checks, assessment_venue=None):
+def grade(out, runtime, record, checks, assessment_venue=None, *, expected_account=None):
     """The assessors on the checked snapshot, then the arm's methodology record: the verdict record. An owner at the
     watchdog is PRODUCT_INCOMPLETE whatever its checks and assessors say (DESIGN "Details every count uses"). The scope
     result is recorded before any assessor runs, so an assessor STOP keeps it (DESIGN "Attempts")."""
@@ -439,6 +452,8 @@ def grade(out, runtime, record, checks, assessment_venue=None):
         fresh, blocked = assessment_snapshot(runtime) if assessment_venue is None else (assessment_venue, None)
         if blocked:
             return dict(record, status='STOP', reason='assessment held: ' + blocked)
+        if expected_account is not None and fresh['account'] != expected_account:
+            return dict(record, status='STOP', reason='assessment held: account changed after reserve check')
         record['assessment_venue'] = fresh
         record['assessor_account'] = fresh['account']
         assessments = assess.assess(out, runtime)
@@ -458,13 +473,53 @@ def grade(out, runtime, record, checks, assessment_venue=None):
     return record
 
 
-def regrade(runtime_path, name, *, expected_account=None):
-    """Assess a cell again from its preserved evidence after an assessor fault (0231 Faults: regrade, never re-dispatch).
-    Its execution record, snapshot and checks stay; the STOP verdict and any partial assessment are kept as .stop-N."""
+def amended_identity(out, record):
+    """Verify the inputs of the reread against the seal. Keep run/result.json and its original identity sealed."""
+    manifest = out / 'evidence.manifest.json'
+    if digest(manifest) != record['evidence_manifest_sha256']:
+        raise ValueError('evidence manifest digest changed')
+    files = json.loads(manifest.read_text())['files']
+    if {str(p.relative_to(out)): digest(p) for p in evidence_files(out)} != files:
+        raise ValueError('raw evidence differs from its manifest')
+    seal = json.loads((out / 'seal.json').read_text())
+    for name in ('plan.json', 'baseline.json'):
+        if digest(out / name) != seal['cell'][name]:
+            raise ValueError(f'{name} differs from its seal')
+    if digest(out.parent.parent / 'instructions.seal.json') != seal['instructions_seal_sha256']:
+        raise ValueError('instruction seal changed')
+    plan = json.loads((out / 'plan.json').read_text())
+    return plan, cell_run.identity(out, plan)
+
+
+def regrade(runtime_path, name, *, expected_account=None, amendment=None):
+    """Regrade an assessor STOP from full checks, or resume grading after a cleared identity STOP from raw evidence."""
     runtime = json.loads(Path(runtime_path).read_text())
     output = Path(runtime['output'])
     out, verdict_path = output / name, output / f'verdict-{name}.json'
     record = json.loads(verdict_path.read_text())
+    if amendment is not None:
+        if (record.get('status') != 'STOP' or record.get('reason') != 'model identity mismatch'
+                or amendment.get('cell') != name or not amendment.get('amendment')
+                or amendment.get('verdict_sha256') != digest(verdict_path)):
+            raise ValueError(f'{name}: amendment does not clear this identity STOP')
+        record['amendment'] = amendment
+        try:
+            plan, record['identity'] = amended_identity(out, record)
+            if record['identity']['status'] != 'MATCH':
+                record['reason'] = 'model identity ' + record['identity']['status'].lower()
+                return write_verdict(verdict_path, record)
+            if 'snapshot' in record:
+                with tempfile.TemporaryDirectory() as temp:
+                    rebuilt = locate.materialize(out, record['snapshot'], Path(temp) / 'snapshot')
+                    if not (out / 'snapshot').is_dir() or locate.packet.tree(rebuilt) != locate.packet.tree(out / 'snapshot'):
+                        raise ValueError('preserved snapshot differs from sealed source')
+            if (out / 'assessment').exists():
+                raise ValueError('assessment already started; its teardown must be proved')
+        except (OSError, ValueError, KeyError, TypeError, locate.LocatorError) as exc:
+            return write_verdict(verdict_path, dict(record, reason=f'amendment evidence: {exc}'))
+        # Replacing this verdict in place keeps one chargeable owner attempt. grade takes fresh credentials after checks.
+        del record['status'], record['reason']
+        return finish(out, runtime, verdict_path, record, plan, None, expected_account=expected_account)
     if record.get('status') != 'STOP' or not str(record.get('reason')).startswith(('assessment failed', 'assessor produced', 'assessment held:')):
         raise SystemExit(f'{name}: only an assessor STOP is regraded')
     venue = json.loads((out / 'seal.json').read_text())['venue']

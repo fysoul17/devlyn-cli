@@ -7,6 +7,7 @@ that started before the owner to no model (DESIGN Q7). And the credential copy, 
 inside the lifecycle that removes them (run). mounts() and create_argv() are the container a cell runs in;
 instructions.py's launch probe (DESIGN Q2) runs its probes in the same container, without credentials.
 """
+from collections import Counter, defaultdict
 import hashlib
 import importlib.util
 import json
@@ -79,8 +80,135 @@ def identity_inventory(out, plan):
 evidence.inventory = identity_inventory
 
 
+def agent_launches(rows, session):
+    """2.1.332 puts the tool_use_id in the user result block and agentId on its enclosing event."""
+    calls, results = defaultdict(set), defaultdict(set)
+    for row in rows:
+        if row.get('sessionId') != session or row.get('isSidechain') is not False or row.get('agentId'):
+            continue
+        blocks = (row.get('message') or {}).get('content')
+        if not isinstance(blocks, list):
+            continue
+        if row.get('type') == 'assistant' and not row.get('isApiErrorMessage') and row['message'].get('model') != '<synthetic>':
+            for block in blocks:
+                if isinstance(block, dict) and block.get('type') == 'tool_use' and isinstance(block.get('id'), str):
+                    args = block.get('input') or {}
+                    launch = block.get('name') == 'Agent' and isinstance(args, dict) and not args.get('resume')
+                    model = args.get('model') if launch else None
+                    calls[block['id']].add(model if isinstance(model, str) else None)
+        elif row.get('type') == 'user' and isinstance(detail := row.get('toolUseResult'), dict):
+            returned = [b for b in blocks if isinstance(b, dict) and b.get('type') == 'tool_result']
+            agent = detail.get('agentId')
+            if isinstance(agent, str) and agent and detail.get('status') != 'subagent_resumed':
+                call = returned[0] if len(returned) == 1 else {}
+                key = call.get('tool_use_id')
+                results[agent].add(key if isinstance(key, str) and not call.get('is_error') else None)
+    counts = Counter(call for ids in results.values() for call in ids)
+    launches = {}
+    for agent, ids in results.items():
+        if len(ids) == 1:
+            call, = ids
+            if call and counts[call] == 1 and len(calls[call]) == 1 and (model := next(iter(calls[call]))):
+                launches[agent] = (call, model)
+    return launches
+
+
+def inferences(rows):
+    """The same assistant records and model spelling as 0233 evidence.transcripts, before grouping by session."""
+    for row in rows:
+        message = row.get('message') or {}
+        if row.get('type') == 'assistant' and not row.get('isApiErrorMessage') and message.get('model') != '<synthetic>':
+            yield row, str(message.get('model')).split('[')[0]
+
+
+def binding_rows(path):
+    """Only complete, regular transcripts can prove an exception. 0233 still checks the readable records."""
+    if path.is_symlink():
+        return None
+    try:
+        rows = [json.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
+    except ValueError:
+        return None
+    return rows if all(isinstance(row, dict) for row in rows) else None
+
+
+def child_usage(messages):
+    """Sum terminal usage once per API message, including cache reads/writes in input (0267's cell sum)."""
+    ids = {row['message'].get('id') for row, _ in messages}
+    terminal = {row['message']['id']: row['message'].get('usage') or {} for row, _ in messages
+                if row['message'].get('id') and row['message'].get('stop_reason')}
+    keys = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens')
+    if ids != terminal.keys() or any(type(u.get(k)) is not int for u in terminal.values() for k in keys):
+        return None, None
+    return sum(u[k] for u in terminal.values() for k in keys[:3]), sum(u[keys[3]] for u in terminal.values())
+
+
+def claude_identity(out, plan, result):
+    """Amendment 1. The owner and its Agent transcripts share a sessionId and a modelUsage envelope."""
+    listed = result['owner_chosen_subagents'] = []
+    stream = lines(out / 'run/stdout')
+    session = next((r.get('session_id') for r in stream if r.get('type') == 'system' and r.get('subtype') == 'init'), None)
+    paths = sorted((out / 'home/.claude/projects').rglob('*.jsonl'))
+    owners = [p for p in paths if p.stem == session and p.parent.parent == out / 'home/.claude/projects']
+    launches = agent_launches(binding_rows(owners[0]) or (), session) if len(owners) == 1 else {}
+    child_dir = owners[0].with_suffix('') / 'subagents' if launches else None
+    stream_models = defaultdict(set)
+    for row, model in inferences(stream):
+        stream_models[row.get('parent_tool_use_id')].add(model)
+    retained = set()
+    separate = {s['session'] for s in result['owner_launched_sessions'] if s['engine'] == 'claude'}
+    child_totals = defaultdict(list)
+    for path in (paths if launches else ()):
+        agent = path.stem.removeprefix('agent-')
+        launch = launches.get(agent) if path == child_dir / f'agent-{agent}.jsonl' else None
+        rows = binding_rows(path) if launch else None
+        messages = list(inferences(lines(path) if rows is None else rows))
+        transcript_models = {m for _, m in messages}
+        models = sorted(transcript_models | stream_models[launch[0]]) if launch else []
+        if (rows is None or not messages or not all(m.startswith(f'claude-{launch[1]}-') for m in models)
+                or any(row.get('sessionId') != session or row.get('agentId') != agent
+                       or row.get('isSidechain') is not True for row, _ in messages)):
+            retained.update((row.get('sessionId'), m) for row, m in messages if row.get('sessionId') not in separate)
+            continue
+        call, requested = launch
+        del stream_models[call]
+        inp, output = child_usage(messages) if transcript_models == set(models) else (None, None)
+        listed.append(dict(agent_id=agent, tool_use_id=call, requested_model=requested,
+                           models=models, input_tokens=inp, output_tokens=output))
+        for model in models:
+            observed = [(row, m) for row, m in messages if m == model]
+            child_totals[model].append(child_usage(observed) if observed else (None, None))
+
+    # Do not excuse the same model on the main thread, or on another, unbound child (including stream-only evidence).
+    owner_models = set().union(*stream_models.values())
+    violations = result['violations']
+    for model in sorted(owner_models - {plan['model']}):
+        entry = f'claude owner ran {model}'
+        if not legacy.INTERNAL.match(model) and entry not in violations:
+            violations.append(entry)
+    exempt = {f'claude session {session} ran {m}' for m in child_totals if (session, m) not in retained}
+    # A readable envelope can expose usage beyond every attributable transcript, even for the same model.
+    final = next((r for r in reversed(stream) if r.get('type') == 'result'), {})
+    excess = set()
+    for raw, usage in (final.get('modelUsage') or {}).items():
+        model = raw.split('[')[0]
+        totals = child_totals.get(model)
+        if totals and all(i is not None for i, _ in totals):
+            counters = [usage.get(k) for k in ('inputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens')]
+            if ((all(type(n) is int for n in counters) and sum(counters) > sum(i for i, _ in totals))
+                    or (type(usage.get('outputTokens')) is int and usage['outputTokens'] > sum(o for _, o in totals))):
+                excess.add(model)
+    exempt.update(f'claude owner ran {m}' for m in child_totals.keys() - owner_models - {m for _, m in retained} - excess)
+    result['violations'] = [v for v in violations if v not in exempt]
+    if result['violations'] or result['owner'] == 'MISMATCH':
+        result['status'] = 'MISMATCH'
+    elif result['status'] == 'MISMATCH':
+        result['status'] = 'UNVERIFIED' if result['gaps'] and result['owner'] == 'MATCH' else result['owner']
+    return result
+
+
 def identity(out, plan):
-    """0233's identity plus one 0267 rule (DESIGN Q7). `devlyn run codex` reads its config through `codex app-server`
+    """0233's identity with Amendment 1 for Claude and DESIGN Q7 for Codex. `devlyn run codex` reads its config through `codex app-server`
     before it starts the owner, so in a Codex cell a traced session whose trace did not start at or after the owner's
     first trace was not launched by the owner: holding a model seat or running an inference there is a violation. A
     session the owner launches stays listed only, as 0233 lists it."""
@@ -92,8 +220,8 @@ def identity(out, plan):
     except codex_trace.SeatConflict as exc:
         return dict(status='MISMATCH', owner='UNVERIFIED', gaps=[], violations=[str(exc)],
                     owner_launched_sessions=None, codex_seats={})
-    if plan['engine'] != 'codex':
-        return result
+    if plan['engine'] == 'claude':
+        return claude_identity(out, plan, result)
     started = {}
     for manifest in (out / 'cell/trace').glob('trace-*/manifest.json'):
         try:

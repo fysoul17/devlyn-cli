@@ -202,8 +202,9 @@ def copy_tree(out, folder, dest):
 
 
 
-def materialize(out, selection):
-    snapshot = out / 'snapshot'
+def materialize(out, selection, snapshot=None):
+    if snapshot is None:
+        snapshot = out / 'snapshot'
     if snapshot.exists():
         raise LocatorError('snapshot already materialized')
     snapshot.mkdir()

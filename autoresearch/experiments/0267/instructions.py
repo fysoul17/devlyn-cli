@@ -686,13 +686,14 @@ def request_row(out, arm, form, probe, seal):
     return problems
 
 
-def models_row(out, arm, form, probe, seal):
-    identity = json.loads((out / 'run/result.json').read_text()).get('identity') or {}
+def models_row(out, identity):
+    if identity is None:
+        identity = json.loads((out / 'run/result.json').read_text()).get('identity') or {}
     return ([] if identity.get('status') == 'MATCH' and identity.get('owner') == 'MATCH' else
             [f'identity {identity.get("status")}, owner {identity.get("owner")}'])
 
 
-def check(cell, plan, seal):
+def check(cell, plan, seal, *, identity=None):
     """Every per-cell assertion of DESIGN for the cell's arm and engine, against SMOKE's forms and the launch probe's
     seal for the cell's task tree; [] passes. Each row is read on its own, so one unreadable row never hides another."""
     out, arm, engine = Path(cell), plan['arm'], plan['config']
@@ -707,7 +708,7 @@ def check(cell, plan, seal):
     rows = [('status-line', status_row), ('devlyn-home', home_row)]
     rows += ([('claude-init', init_row)] if engine == 'claude' else
              [('codex-home', codex_home_row), ('codex-request', request_row)])
-    rows.append(('models', models_row))
+    rows.append(('models', lambda *_: models_row(out, identity)))
     violations = []
     for name, row in rows:
         try:
