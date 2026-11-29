@@ -132,15 +132,35 @@ def binding_rows(path):
     return rows if all(isinstance(row, dict) for row in rows) else None
 
 
-def child_usage(messages):
-    """Sum terminal usage once per API message, including cache reads/writes in input (0267's cell sum)."""
-    ids = {row['message'].get('id') for row, _ in messages}
-    terminal = {row['message']['id']: row['message'].get('usage') or {} for row, _ in messages
-                if row['message'].get('id') and row['message'].get('stop_reason')}
-    keys = ('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens')
-    if ids != terminal.keys() or any(type(u.get(k)) is not int for u in terminal.values() for k in keys):
+def counter_sum(values):
+    return sum(values) if values and all(type(n) is int and n >= 0 for n in values) else None
+
+
+def usage_pair(usage, input_keys, output_key):
+    if not isinstance(usage, dict):
         return None, None
-    return sum(u[k] for u in terminal.values() for k in keys[:3]), sum(u[keys[3]] for u in terminal.values())
+    return counter_sum([usage.get(k) for k in input_keys]), counter_sum([usage.get(output_key)])
+
+
+def sum_pairs(pairs):
+    return counter_sum([i for i, _ in pairs]), counter_sum([o for _, o in pairs])
+
+
+def child_usage(messages):
+    """Count each API message once. Its terminal blocks must agree on usage."""
+    terminal = defaultdict(set)
+    for row, _ in messages:
+        message = row['message']
+        mid = message.get('id')
+        if not isinstance(mid, str) or not mid:
+            return None, None
+        pairs = terminal[mid]
+        if message.get('stop_reason'):
+            pairs.add(usage_pair(message.get('usage'), ('input_tokens', 'cache_creation_input_tokens',
+                                                        'cache_read_input_tokens'), 'output_tokens'))
+    if any(len(pairs) != 1 for pairs in terminal.values()):
+        return None, None
+    return sum_pairs([pair for pairs in terminal.values() for pair in pairs])
 
 
 def claude_identity(out, plan, result):
@@ -171,13 +191,15 @@ def claude_identity(out, plan, result):
             retained.update((row.get('sessionId'), m) for row, m in messages if row.get('sessionId') not in separate)
             continue
         call, requested = launch
-        del stream_models[call]
-        inp, output = child_usage(messages) if transcript_models == set(models) else (None, None)
+        stream_models[call].difference_update(transcript_models)
+        totals = []
+        for model in models:
+            pair = child_usage([(row, m) for row, m in messages if m == model])
+            child_totals[model].append(pair)
+            totals.append(pair)
+        inp, output = sum_pairs(totals)
         listed.append(dict(agent_id=agent, tool_use_id=call, requested_model=requested,
                            models=models, input_tokens=inp, output_tokens=output))
-        for model in models:
-            observed = [(row, m) for row, m in messages if m == model]
-            child_totals[model].append(child_usage(observed) if observed else (None, None))
 
     # Do not excuse the same model on the main thread, or on another, unbound child (including stream-only evidence).
     owner_models = set().union(*stream_models.values())
@@ -186,19 +208,24 @@ def claude_identity(out, plan, result):
         entry = f'claude owner ran {model}'
         if not legacy.INTERNAL.match(model) and entry not in violations:
             violations.append(entry)
-    exempt = {f'claude session {session} ran {m}' for m in child_totals if (session, m) not in retained}
-    # A readable envelope can expose usage beyond every attributable transcript, even for the same model.
+    # Both violations require positive attribution across every envelope alias and every bound child of the model.
     final = next((r for r in reversed(stream) if r.get('type') == 'result'), {})
-    excess = set()
-    for raw, usage in (final.get('modelUsage') or {}).items():
-        model = raw.split('[')[0]
-        totals = child_totals.get(model)
-        if totals and all(i is not None for i, _ in totals):
-            counters = [usage.get(k) for k in ('inputTokens', 'cacheCreationInputTokens', 'cacheReadInputTokens')]
-            if ((all(type(n) is int for n in counters) and sum(counters) > sum(i for i, _ in totals))
-                    or (type(usage.get('outputTokens')) is int and usage['outputTokens'] > sum(o for _, o in totals))):
-                excess.add(model)
-    exempt.update(f'claude owner ran {m}' for m in child_totals.keys() - owner_models - {m for _, m in retained} - excess)
+    envelope = defaultdict(list)
+    if isinstance(final.get('modelUsage'), dict):
+        for raw, usage in final['modelUsage'].items():
+            envelope[raw.split('[')[0]].append(usage_pair(usage, ('inputTokens', 'cacheCreationInputTokens',
+                                                                 'cacheReadInputTokens'), 'outputTokens'))
+    exempt = set()
+    retained_models = {m for _, m in retained}
+    for model, totals in child_totals.items():
+        child_in, child_out = sum_pairs(totals)
+        env_in, env_out = sum_pairs(envelope[model])
+        if None in (child_in, child_out, env_in, env_out) or env_in > child_in or env_out > child_out:
+            continue
+        if (session, model) not in retained:
+            exempt.add(f'claude session {session} ran {model}')
+        if model not in owner_models and model not in retained_models:
+            exempt.add(f'claude owner ran {model}')
     result['violations'] = [v for v in violations if v not in exempt]
     if result['violations'] or result['owner'] == 'MISMATCH':
         result['status'] = 'MISMATCH'

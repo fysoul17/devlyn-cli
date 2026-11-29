@@ -100,10 +100,93 @@ def test_a_bound_agent_cannot_cover_other_sonnet_calls(tmp_path, records, source
     assert (result['status'], len(result['owner_chosen_subagents'])) == ('MISMATCH', 1)
     assert f'claude owner ran {SONNET}' in result['violations']
     assert (f'claude session {SESSION} ran {SONNET}' in result['violations']) == (
-        source in ('main transcript', 'unbound sibling'))
+        source != 'main stream')
 
 
-@pytest.mark.parametrize('case', ['match', 'mismatch', 'assertion fails', 'raw evidence changed', 'snapshot changed'])
+@pytest.mark.parametrize(('missing', 'envelope_output', 'readable_output'), [
+    ('input_tokens', 552, 551), ('stop_reason', 999999, None), ('non-int input', 999999, 551),
+    ('output_tokens', 551, None), ('conflicting terminal blocks', 551, None)])
+def test_incomplete_child_cannot_exempt_either_violation(tmp_path, records, missing, envelope_output, readable_output):
+    message = records['sidechain'][0]['message']
+    if missing == 'stop_reason':
+        del message['stop_reason']
+    elif missing == 'non-int input':
+        message['usage']['input_tokens'] = '2'
+    elif missing == 'conflicting terminal blocks':
+        records['sidechain'][1]['message']['usage']['output_tokens'] = 421
+    else:
+        del message['usage'][missing]
+    records['stdout'][-1]['modelUsage'][SONNET]['outputTokens'] = envelope_output
+    transcripts(tmp_path, records)
+    result = cell.identity(tmp_path, PLAN)
+    assert result['status'] == 'MISMATCH'
+    assert set(result['violations']) == {f'claude owner ran {SONNET}', f'claude session {SESSION} ran {SONNET}'}
+    assert result['owner_chosen_subagents'][0]['output_tokens'] == readable_output
+
+
+@pytest.mark.parametrize('case', ['missing cache counter', 'boolean output', 'missing model', 'invalid alias'])
+def test_incomplete_envelope_cannot_exempt_session(tmp_path, records, case):
+    usage = records['stdout'][-1]['modelUsage']
+    if case == 'missing cache counter':
+        usage[SONNET]['inputTokens'] = 999999
+        del usage[SONNET]['cacheCreationInputTokens']
+    elif case == 'boolean output':
+        usage[SONNET]['outputTokens'] = True
+    elif case == 'missing model':
+        del usage[SONNET]
+    else:
+        usage[SONNET + '[1m]'] = None
+    transcripts(tmp_path, records)
+    result = cell.identity(tmp_path, PLAN)
+    assert result['status'] == 'MISMATCH'
+    assert f'claude session {SESSION} ran {SONNET}' in result['violations']
+    if case != 'missing model':
+        assert f'claude owner ran {SONNET}' in result['violations']
+
+
+@pytest.mark.parametrize(('output', 'alias_output', 'alias_input', 'status'), [
+    (400, 400, 0, 'MISMATCH'), (551, 1, 0, 'MISMATCH'), (400, 151, 1, 'MISMATCH'), (400, 151, 0, 'MATCH')])
+def test_normalized_envelope_sums(tmp_path, records, output, alias_output, alias_input, status):
+    usage = records['stdout'][-1]['modelUsage']
+    usage[SONNET]['outputTokens'] = output
+    usage[SONNET + '[1m]'] = dict(inputTokens=alias_input, outputTokens=alias_output,
+                                  cacheReadInputTokens=0, cacheCreationInputTokens=0)
+    transcripts(tmp_path, records)
+    result = cell.identity(tmp_path, PLAN)
+    assert result['status'] == status
+    assert set(result['violations']) == ({f'claude owner ran {SONNET}', f'claude session {SESSION} ran {SONNET}'}
+                                         if status == 'MISMATCH' else set())
+
+
+@pytest.mark.parametrize('in_envelope', [True, False])
+def test_stream_only_model_on_bound_call_is_not_exempt(tmp_path, records, in_envelope):
+    model = 'claude-sonnet-4-6'
+    records['stdout'][2]['message']['model'] = model
+    if in_envelope:
+        usage = records['stdout'][-1]['modelUsage']
+        usage[model] = dict(usage[SONNET])
+    transcripts(tmp_path, records)
+    result = cell.identity(tmp_path, PLAN)
+    assert (result['status'], result['violations']) == ('MISMATCH', [f'claude owner ran {model}'])
+
+
+@pytest.mark.parametrize('model', [OPUS, 'claude-haiku-5-5'])
+@pytest.mark.parametrize('unbound', [False, True])
+def test_registered_and_internal_children_follow_existing_rule(tmp_path, records, model, unbound):
+    if unbound:
+        records['owner'].pop()  # no tool result binding
+        records['owner'][0]['message']['content'][0]['input']['model'] = model.split('-')[1]
+    for row in [*records['sidechain'], records['stdout'][2]]:
+        row['message']['model'] = model
+    usage = records['stdout'][-1]['modelUsage']
+    usage[model] = usage.pop(SONNET)
+    transcripts(tmp_path, records)
+    result = cell.identity(tmp_path, PLAN)
+    assert (result['status'], result['violations'], result['owner_chosen_subagents']) == ('MATCH', [], [])
+
+
+@pytest.mark.parametrize('case', ['match', 'mismatch', 'assertion fails', 'raw evidence changed', 'snapshot changed',
+                                  'caller changed', 'prompt changed', 'caller changed during hold'])
 def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, case):
     root = tmp_path
     name = 'c001-B5-claude-A-r1'
@@ -123,7 +206,11 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     subprocess.run(['git', 'init', '-q', str(work)], check=True)
     (work / 'source').write_text('submitted')
     (out / 'plan.json').write_text(json.dumps(plan))
-    (out / 'baseline.json').write_text('{}')
+    caller = out / 'harness/caller.json'
+    caller.parent.mkdir()
+    caller.write_text(json.dumps(dict(requirements=['original'])))
+    (out / 'baseline.json').write_text(json.dumps(dict(caller_sha256=runner.digest(caller))))
+    (out / 'prompt.txt').write_text('original prompt')
     selected = dict(kind='anchor', path='cell/work')
     runner.locate.materialize(out, selected)
     (out / 'checks.json').write_text(json.dumps(dict(changed=['source'], scope_violations=[])))
@@ -131,7 +218,7 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     instructions.write_text(json.dumps(dict(qualification=dict(status='PASS'), forms=dict(claude={'arm': 'B'}),
                                             launch=dict(claude=dict(B5={'arm': 'B'})))))
     (out / 'seal.json').write_text(json.dumps(dict(
-        cell={f: runner.digest(out / f) for f in ('plan.json', 'baseline.json')}, venue=dict(account=['original']),
+        cell={f: runner.digest(out / f) for f in ('plan.json', 'baseline.json', 'prompt.txt')}, venue=dict(account=['original']),
         instructions_seal_sha256=runner.digest(instructions))))
     sealed, failures = runner.seal_after_teardown(out)
     assert not failures
@@ -178,6 +265,17 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
         (out / 'run/stdout').write_text('')
     elif case == 'snapshot changed':
         (out / 'snapshot/source').write_text('different')
+    elif case == 'prompt changed':
+        (out / 'prompt.txt').write_text('different prompt')
+    elif case in ('caller changed', 'caller changed during hold'):
+        if case == 'caller changed during hold':
+            runner.assessment_snapshot.return_value = (None, 'token expiry')
+            assert not lane.dispatch(slots[0])
+            assert json.loads(verdict.read_text())['reason'] == 'assessment held: token expiry'
+            runner.check.check.assert_called_once()
+            runner.check.check.reset_mock()
+            runner.assessment_snapshot.return_value = (dict(account=['current']), None)
+        caller.write_text(json.dumps(dict(requirements=['different'])))
     if case == 'match':
         lane.run()
         lane.run()  # a restart skips the finished slot
@@ -203,6 +301,9 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     else:
         assert final['status'] == 'STOP'
         assert {'mismatch': 'model identity mismatch', 'assertion fails': 'instruction assertion:',
-                'raw evidence changed': 'amendment evidence:', 'snapshot changed': 'amendment evidence:'}[case] in final['reason']
+                'raw evidence changed': 'amendment evidence:', 'snapshot changed': 'amendment evidence:',
+                'caller changed': 'harness/caller.json differs from its sealed baseline',
+                'caller changed during hold': 'harness/caller.json differs from its sealed baseline',
+                'prompt changed': 'prompt.txt differs from its seal'}[case] in final['reason']
     runner.run.assert_not_called()
     lane.lock.close()

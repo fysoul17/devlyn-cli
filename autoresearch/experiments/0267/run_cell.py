@@ -473,6 +473,17 @@ def grade(out, runtime, record, checks, assessment_venue=None, *, expected_accou
     return record
 
 
+def verify_amendment_inputs(out):
+    seal = json.loads((out / 'seal.json').read_text())
+    for name in ('plan.json', 'baseline.json', 'prompt.txt'):
+        if digest(out / name) != seal['cell'][name]:
+            raise ValueError(f'{name} differs from its seal')
+    baseline = json.loads((out / 'baseline.json').read_text())
+    if digest(out / 'harness/caller.json') != baseline['caller_sha256']:
+        raise ValueError('harness/caller.json differs from its sealed baseline')
+    return seal
+
+
 def amended_identity(out, record):
     """Verify the inputs of the reread against the seal. Keep run/result.json and its original identity sealed."""
     manifest = out / 'evidence.manifest.json'
@@ -481,10 +492,7 @@ def amended_identity(out, record):
     files = json.loads(manifest.read_text())['files']
     if {str(p.relative_to(out)): digest(p) for p in evidence_files(out)} != files:
         raise ValueError('raw evidence differs from its manifest')
-    seal = json.loads((out / 'seal.json').read_text())
-    for name in ('plan.json', 'baseline.json'):
-        if digest(out / name) != seal['cell'][name]:
-            raise ValueError(f'{name} differs from its seal')
+    seal = verify_amendment_inputs(out)
     if digest(out.parent.parent / 'instructions.seal.json') != seal['instructions_seal_sha256']:
         raise ValueError('instruction seal changed')
     plan = json.loads((out / 'plan.json').read_text())
@@ -522,7 +530,14 @@ def regrade(runtime_path, name, *, expected_account=None, amendment=None):
         return finish(out, runtime, verdict_path, record, plan, None, expected_account=expected_account)
     if record.get('status') != 'STOP' or not str(record.get('reason')).startswith(('assessment failed', 'assessor produced', 'assessment held:')):
         raise SystemExit(f'{name}: only an assessor STOP is regraded')
-    venue = json.loads((out / 'seal.json').read_text())['venue']
+    if 'amendment' in record:  # an assessor hold can resume the amended attempt on a later restart
+        try:
+            seal = verify_amendment_inputs(out)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return write_verdict(verdict_path, dict(record, reason=f'amendment evidence: {exc}'))
+    else:
+        seal = json.loads((out / 'seal.json').read_text())
+    venue = seal['venue']
     fresh, blocked = assessment_snapshot(runtime)
     if blocked:
         print(f'{name}: not regraded: {blocked}', file=sys.stderr)
