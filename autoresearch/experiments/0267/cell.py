@@ -146,13 +146,13 @@ def sum_pairs(pairs):
     return counter_sum([i for i, _ in pairs]), counter_sum([o for _, o in pairs])
 
 
-def child_usage(messages):
-    """Count each API message once. Its terminal blocks must agree on usage."""
+def child_usage(messages, child_counts):
+    """Count each API message once. Its child must be unique and its terminal blocks must agree on usage."""
     terminal = defaultdict(set)
     for row, _ in messages:
         message = row['message']
         mid = message.get('id')
-        if not isinstance(mid, str) or not mid:
+        if not isinstance(mid, str) or not mid or child_counts[mid] != 1:
             return None, None
         pairs = terminal[mid]
         if message.get('stop_reason'):
@@ -177,7 +177,7 @@ def claude_identity(out, plan, result):
         stream_models[row.get('parent_tool_use_id')].add(model)
     retained = set()
     separate = {s['session'] for s in result['owner_launched_sessions'] if s['engine'] == 'claude'}
-    child_totals = defaultdict(list)
+    bound, child_counts = [], Counter()
     for path in (paths if launches else ()):
         agent = path.stem.removeprefix('agent-')
         launch = launches.get(agent) if path == child_dir / f'agent-{agent}.jsonl' else None
@@ -190,11 +190,14 @@ def claude_identity(out, plan, result):
                        or row.get('isSidechain') is not True for row, _ in messages)):
             retained.update((row.get('sessionId'), m) for row, m in messages if row.get('sessionId') not in separate)
             continue
-        call, requested = launch
-        stream_models[call].difference_update(transcript_models)
+        stream_models[launch[0]].difference_update(transcript_models)
+        bound.append((agent, launch, models, messages))
+        child_counts.update({mid for row, _ in messages if isinstance(mid := row['message'].get('id'), str)})
+    child_totals = defaultdict(list)
+    for agent, (call, requested), models, messages in bound:
         totals = []
         for model in models:
-            pair = child_usage([(row, m) for row, m in messages if m == model])
+            pair = child_usage([(row, m) for row, m in messages if m == model], child_counts)
             child_totals[model].append(pair)
             totals.append(pair)
         inp, output = sum_pairs(totals)

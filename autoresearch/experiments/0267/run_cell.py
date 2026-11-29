@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -410,6 +411,11 @@ def finish(out, runtime, verdict_path, record, plan, stop, *, expected_account=N
         if record['owner_ran'] and 'scope_violations' not in record:  # a locator STOP has its scope_error already
             record = stop_evidence(out, record, proved=record['teardown'] == 'CLEAN')
         return write_verdict(verdict_path, record)
+    if 'amendment' in record:
+        try:
+            record['amendment_grading_sha256'] = amendment_grading_digests(out, runtime)
+        except (OSError, ValueError, KeyError) as exc:
+            return write_verdict(verdict_path, dict(record, status='STOP', reason=f'amendment evidence: {exc}'))
     return write_graded(out, verdict_path, grade(out, runtime, record, checks, expected_account=expected_account))
 
 
@@ -473,6 +479,31 @@ def grade(out, runtime, record, checks, assessment_venue=None, *, expected_accou
     return record
 
 
+def tree_sha256(root, *, directory_modes=True):
+    """Hash the whole directory the assessor reads, including hidden entries, modes and symlink targets."""
+    def entry(path):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            return (mode if directory_modes else stat.S_IFDIR), {child.name: entry(child) for child in path.iterdir()}
+        if stat.S_ISLNK(mode):
+            return mode, os.readlink(path)
+        if stat.S_ISREG(mode):
+            return mode, digest(path)
+        raise ValueError(f'unsupported entry in {root.name}: {path.relative_to(root)}')
+
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f'{root.name} is not a preserved directory')
+    return hashlib.sha256(json.dumps(entry(root), sort_keys=True).encode()).hexdigest()
+
+
+def amendment_grading_digests(out, runtime):
+    # assess.review_tree clones cell/work before overlaying the snapshot. seal.json supplies the original venue
+    # and the expected digests of the plan, baseline and prompt. The runtime names the assessor image by digest.
+    return {'snapshot': tree_sha256(out / 'snapshot'), 'checks.json': digest(out / 'checks.json'),
+            'cell/work/.git': tree_sha256(out / 'cell/work/.git'), 'seal.json': digest(out / 'seal.json'),
+            'image': runtime['image']}
+
+
 def verify_amendment_inputs(out):
     seal = json.loads((out / 'seal.json').read_text())
     for name in ('plan.json', 'baseline.json', 'prompt.txt'):
@@ -519,7 +550,9 @@ def regrade(runtime_path, name, *, expected_account=None, amendment=None):
             if 'snapshot' in record:
                 with tempfile.TemporaryDirectory() as temp:
                     rebuilt = locate.materialize(out, record['snapshot'], Path(temp) / 'snapshot')
-                    if not (out / 'snapshot').is_dir() or locate.packet.tree(rebuilt) != locate.packet.tree(out / 'snapshot'):
+                    # materialize creates directories with the current umask. The held tree itself keeps its modes.
+                    expected = tree_sha256(rebuilt, directory_modes=False)
+                    if tree_sha256(out / 'snapshot', directory_modes=False) != expected:
                         raise ValueError('preserved snapshot differs from sealed source')
             if (out / 'assessment').exists():
                 raise ValueError('assessment already started; its teardown must be proved')
@@ -532,6 +565,9 @@ def regrade(runtime_path, name, *, expected_account=None, amendment=None):
         raise SystemExit(f'{name}: only an assessor STOP is regraded')
     if 'amendment' in record:  # an assessor hold can resume the amended attempt on a later restart
         try:
+            for name_of_input, actual in amendment_grading_digests(out, runtime).items():
+                if actual != record['amendment_grading_sha256'][name_of_input]:
+                    raise ValueError(f'{name_of_input} differs from the amended grading evidence')
             seal = verify_amendment_inputs(out)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             return write_verdict(verdict_path, dict(record, reason=f'amendment evidence: {exc}'))

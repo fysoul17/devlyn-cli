@@ -1,6 +1,7 @@
 """Amendment 1 on reduced 2.1.332 records from c021. The driver exercises its real clear, reread and grading path."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 from unittest.mock import Mock
@@ -158,6 +159,30 @@ def test_normalized_envelope_sums(tmp_path, records, output, alias_output, alias
                                          if status == 'MISMATCH' else set())
 
 
+@pytest.mark.parametrize('shared_id', [False, True])
+def test_two_bound_children_must_account_for_distinct_messages(tmp_path, records, shared_id):
+    owner, result = records['owner']
+    call = owner['message']['content'][0]
+    records['owner'] += [
+        dict(owner, message=dict(owner['message'], content=[dict(call, id='call-2')])),
+        dict(result, message=dict(content=[dict(type='tool_result', tool_use_id='call-2')]),
+             toolUseResult=dict(status='completed', agentId='second'))]
+    first = records['sidechain'][0]
+    message = dict(first['message'])
+    if not shared_id:
+        message['id'] = 'distinct-message'
+    records['stdout'][-1]['modelUsage'][SONNET]['outputTokens'] += message['usage']['output_tokens']
+    path = transcripts(tmp_path, records)
+    write_rows(path.with_name('agent-second.jsonl'), [dict(first, agentId='second', message=message)])
+    identity = cell.identity(tmp_path, PLAN)
+    assert len(identity['owner_chosen_subagents']) == 2
+    assert identity['status'] == ('MISMATCH' if shared_id else 'MATCH')
+    assert set(identity['violations']) == ({f'claude owner ran {SONNET}', f'claude session {SESSION} ran {SONNET}'}
+                                           if shared_id else set())
+    assert [c['output_tokens'] for c in identity['owner_chosen_subagents']] == (
+        [None, None] if shared_id else [551, 129])
+
+
 @pytest.mark.parametrize('in_envelope', [True, False])
 def test_stream_only_model_on_bound_call_is_not_exempt(tmp_path, records, in_envelope):
     model = 'claude-sonnet-4-6'
@@ -186,7 +211,11 @@ def test_registered_and_internal_children_follow_existing_rule(tmp_path, records
 
 
 @pytest.mark.parametrize('case', ['match', 'mismatch', 'assertion fails', 'raw evidence changed', 'snapshot changed',
-                                  'caller changed', 'prompt changed', 'caller changed during hold'])
+                                  'caller changed', 'prompt changed', 'caller changed during hold',
+                                  'snapshot changed during hold', 'checks changed during hold', 'unchanged during hold',
+                                  'git changed during hold', 'seal changed during hold', 'extra snapshot entry during hold',
+                                  'snapshot mode changed during hold', 'image changed during hold',
+                                  'checks changed after assessor failure', 'legacy hold without digests'])
 def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, case):
     root = tmp_path
     name = 'c001-B5-claude-A-r1'
@@ -213,6 +242,7 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     (out / 'prompt.txt').write_text('original prompt')
     selected = dict(kind='anchor', path='cell/work')
     runner.locate.materialize(out, selected)
+    (out / 'snapshot').chmod(0o755)
     (out / 'checks.json').write_text(json.dumps(dict(changed=['source'], scope_violations=[])))
     instructions = root / 'instructions.seal.json'
     instructions.write_text(json.dumps(dict(qualification=dict(status='PASS'), forms=dict(claude={'arm': 'B'}),
@@ -230,7 +260,8 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     runner.write_verdict(verdict, record)
     original_sha = runner.digest(verdict)
     runtime = root / 'runtime.json'
-    runtime.write_text(json.dumps(dict(output=str(out.parent), lane='claude', renewal_lock=str(root / 'renewal.lock'),
+    runtime.write_text(json.dumps(dict(output=str(out.parent), image='sha256:original', lane='claude',
+                                       renewal_lock=str(root / 'renewal.lock'),
                                        check_lock=str(root / 'check.lock'), caps=dict(seven_day=95, five_hour=95))))
     slots = [[name, 'B5', 'A', 'claude']]
     lane = driver.Driver(runtime, slots)
@@ -254,38 +285,74 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     monkeypatch.setattr(lane, 'ready', Mock(return_value=True))
     lane.approved_account = ['current']
     monkeypatch.setattr(runner, 'assessment_snapshot', Mock(return_value=(dict(account=['current']), None)))
-    checks = dict(product_check_pass=True, scope_violations=[], oracle=['full deterministic checks'])
+    checks = dict(product_check_pass=not case.startswith('checks changed'), adjudication_needed=False,
+                  scope_violations=[], oracle=['full deterministic checks'])
     def evaluate(out, _runtime):
         (out / 'checks.json').write_text(json.dumps(checks))
         return checks
     monkeypatch.setattr(runner.check, 'check', Mock(side_effect=evaluate))
     assessments = [dict(complete=True, severe=0, exit_code=0)] * 2
     monkeypatch.setattr(runner.assess, 'assess', Mock(return_value=assessments))
+    retry = 'during hold' in case or case in ('checks changed after assessor failure', 'legacy hold without digests')
+    if retry:
+        if case == 'checks changed after assessor failure':
+            runner.assess.assess.side_effect = RuntimeError('fixture fault')
+            reason = 'assessment failed: fixture fault'
+        else:
+            runner.assessment_snapshot.return_value = (None, 'token expiry')
+            reason = 'assessment held: token expiry'
+        mask = os.umask(0o077)  # the restart rebuilds directories under a different umask
+        try:
+            assert not lane.dispatch(slots[0])
+        finally:
+            os.umask(mask)
+        assert json.loads(verdict.read_text())['reason'] == reason
+        runner.check.check.assert_called_once()
+        runner.check.check.reset_mock()
+        assert runner.assess.assess.call_count == int(case == 'checks changed after assessor failure')
+        runner.assess.assess.reset_mock(side_effect=True)
+        runner.assessment_snapshot.return_value = (dict(account=['current']), None)
+        held_sha = runner.digest(verdict)
     if case == 'raw evidence changed':
         (out / 'run/stdout').write_text('')
-    elif case == 'snapshot changed':
+    elif case in ('snapshot changed', 'snapshot changed during hold'):
         (out / 'snapshot/source').write_text('different')
+    elif case == 'snapshot mode changed during hold':
+        (out / 'snapshot').chmod(0o700)
+    elif case == 'extra snapshot entry during hold':
+        (out / 'snapshot/.devlyn/checks-final').mkdir(parents=True)
+        (out / 'snapshot/.devlyn/checks-final/result').write_text('different assessor packet')
+    elif case.startswith('checks changed'):
+        (out / 'checks.json').write_text(json.dumps(dict(checks, product_check_pass=True)))
+    elif case == 'git changed during hold':
+        with (work / '.git/config').open('a') as stream:
+            stream.write('# changed\n')
+    elif case == 'seal changed during hold':
+        path = out / 'seal.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), venue=dict(account=['other']))))
+    elif case == 'image changed during hold':
+        runtime.write_text(json.dumps(dict(json.loads(runtime.read_text()), image='sha256:different')))
+    elif case == 'legacy hold without digests':
+        held = json.loads(verdict.read_text())
+        held.pop('amendment_grading_sha256', None)
+        runner.write_verdict(verdict, held)
     elif case == 'prompt changed':
         (out / 'prompt.txt').write_text('different prompt')
     elif case in ('caller changed', 'caller changed during hold'):
-        if case == 'caller changed during hold':
-            runner.assessment_snapshot.return_value = (None, 'token expiry')
-            assert not lane.dispatch(slots[0])
-            assert json.loads(verdict.read_text())['reason'] == 'assessment held: token expiry'
-            runner.check.check.assert_called_once()
-            runner.check.check.reset_mock()
-            runner.assessment_snapshot.return_value = (dict(account=['current']), None)
         caller.write_text(json.dumps(dict(requirements=['different'])))
-    if case == 'match':
+    success = case in ('match', 'unchanged during hold')
+    if success:
         lane.run()
         lane.run()  # a restart skips the finished slot
-        runner.check.check.assert_called_once()
+        assert runner.check.check.call_count == int(not retry)
         runner.assess.assess.assert_called_once()
         lane.ready.assert_called_once_with(1500, None, None)
     else:
         with pytest.raises(driver.Stopped):
             lane.run()
         assert lane.state['harm_latch']['verdict_sha256'] == runner.digest(verdict) != original_sha
+        if retry:
+            assert held_sha != runner.digest(verdict)
         runner.check.check.assert_not_called()
         runner.assess.assess.assert_not_called()
     final = json.loads(verdict.read_text())
@@ -293,8 +360,11 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
     assert (final['usage'], final['input_tokens'], final['output_tokens']) == ('COMPLETE', 136732, 2472)
     assert (out / 'run/result.json').read_text() == original_result
     assert runner.digest(out / 'evidence.manifest.json') == sealed
-    assert not list(out.parent.glob('*.stop-*'))
-    if case == 'match':
+    archives = list(out.parent.glob('*.stop-*'))
+    assert len(archives) == int(success and retry)
+    if archives:
+        assert runner.digest(archives[0]) == held_sha
+    if success:
         assert (final['status'], final['identity']['status'], final['assessments']) == ('COMPLETE', 'MATCH', assessments)
         assert final['oracle'] == checks['oracle']
         assert 'reason' not in final
@@ -304,6 +374,6 @@ def test_cleared_identity_stop_gets_one_outcome(tmp_path, records, monkeypatch, 
                 'raw evidence changed': 'amendment evidence:', 'snapshot changed': 'amendment evidence:',
                 'caller changed': 'harness/caller.json differs from its sealed baseline',
                 'caller changed during hold': 'harness/caller.json differs from its sealed baseline',
-                'prompt changed': 'prompt.txt differs from its seal'}[case] in final['reason']
+                'prompt changed': 'prompt.txt differs from its seal'}.get(case, 'amendment evidence:') in final['reason']
     runner.run.assert_not_called()
     lane.lock.close()
