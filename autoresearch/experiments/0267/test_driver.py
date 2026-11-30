@@ -1,5 +1,6 @@
 """Offline tests for 0267's schedule and two-lane driver. driver.py runs from a temp copy beside the fake
 fixtures/driver/run_cell.py, so no Docker, keychain, network or model is touched."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
 import importlib.util
@@ -651,6 +652,60 @@ class Renewal(unittest.TestCase):
                              [('hold', 'renewal needs owner')])
 
 
+@pytest.mark.parametrize(('header', 'deadline', 'seconds'), [
+    ('1800', '2026-11-30T13:40:00.500000+00:00', 1800),
+    ('Mon, 30 Nov 2026 13:40:00 GMT', '2026-11-30T13:40:00+00:00', 1800),
+    (None, '2026-11-30T13:25:00.500000+00:00', 900),
+    ('private-garbage', '2026-11-30T13:25:00.500000+00:00', 900)])
+def test_usage_429_shared_wait(tmp_path, header, deadline, seconds):
+    claude, codex = lane(tmp_path, 'claude'), lane(tmp_path, 'codex')
+    start = datetime.datetime.fromisoformat('2026-11-30T13:10:00.500000+00:00')
+    until = datetime.datetime.fromisoformat(deadline)
+    headers = {'Retry-After': header} if header is not None else {}
+    limited = urllib.error.HTTPError('fixture', 429, 'private-error-text', headers, None)
+    login = dict(snapshot(20000), access_token='private-access-token')
+    with mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock, host(), \
+            mock.patch.object(driver, 'credential', return_value=login) as profile, \
+            mock.patch.object(driver.cell, 'claude_limits', side_effect=[limited, WINDOWS]) as usage:
+        clock.now.return_value = start
+        assert not claude.ready()
+        clock.now.return_value = until - datetime.timedelta(microseconds=1)
+        assert not codex.ready()
+        claude.lock.close()
+        claude = lane(tmp_path, 'claude')
+        assert not claude.ready()
+        assert usage.call_count == profile.call_count == 1
+        wait = (claude.output / 'claude-usage-wait.json').read_text()
+        assert json.loads(wait) == dict(not_before=deadline, retry_after_seconds=seconds)
+        for d in (claude, codex):
+            holds = events(tmp_path, d.lane)
+            assert all(e['event'] == 'hold' and deadline in e['reason'] for e in holds)
+            assert 'private-' not in d.log_path.read_text() + d.status_path.read_text() + wait
+        clock.now.return_value = until
+        assert codex.ready()
+        assert usage.call_count == profile.call_count == 2
+    claude.lock.close()
+    codex.lock.close()
+
+
+def test_overlapping_ready_calls_share_the_first_429(tmp_path):
+    lanes = [lane(tmp_path, name) for name in ('claude', 'codex')]
+    arrived = threading.Barrier(2)
+
+    def credential(_runtime):
+        arrived.wait(timeout=5)  # both lanes started readiness before either received a 429
+        return snapshot(20000)
+
+    limited = urllib.error.HTTPError('fixture', 429, 'Too Many Requests', {'Retry-After': '1800'}, None)
+    with host(), mock.patch.object(driver, 'credential', side_effect=credential), \
+            mock.patch.object(driver.cell, 'claude_limits', side_effect=limited) as usage, ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(driver.Driver.ready, lanes)) == [False, False]
+        usage.assert_called_once()
+    assert lanes[0].state['current']['reason'] == lanes[1].state['current']['reason']
+    for d in lanes:
+        d.lock.close()
+
+
 class Guards(unittest.TestCase):
     def test_token_guard_3600_for_a_cell_and_1500_for_an_assessor_redo(self):
         self.assertEqual(driver.cell.MIN_TOKEN_SECONDS, 3600)
@@ -678,14 +733,14 @@ class Guards(unittest.TestCase):
                 d.run()
             self.assertEqual([call.args[0] for call in ready.call_args_list], [3600, 1500])
 
-    def test_one_usage_read_per_dispatch_and_429_holds_60_seconds(self):
+    def test_one_usage_read_per_dispatch_and_503_holds_60_seconds(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             seal(root)
             d = lane(root, 'claude', [row('c001-'), row('c002-')])
             run, called = cells(d.output, {r[0]: [COMPLETE] for r in d.slots})
-            limited = urllib.error.HTTPError('https://api.anthropic.com/api/oauth/usage', 429,
-                                             'Too Many Requests', None, None)
+            limited = urllib.error.HTTPError('https://api.anthropic.com/api/oauth/usage', 503,
+                                             'Service Unavailable', {'Retry-After': '1800'}, None)
             with mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
                     mock.patch.object(driver.cell, 'claude_limits', side_effect=[limited, WINDOWS, WINDOWS]) as limits, \
                     mock.patch.object(driver.cell, 'run', side_effect=run), \
@@ -695,7 +750,8 @@ class Guards(unittest.TestCase):
             self.assertEqual(limits.call_count, 3)
             self.assertEqual([call.args for call in sleep.call_args_list], [(60,)])
             self.assertEqual([e['reason'] for e in events(root, 'claude') if e['event'] == 'hold'],
-                             ['Claude window check failed: HTTP Error 429: Too Many Requests'])
+                             ['Claude window check failed: HTTP Error 503: Service Unavailable'])
+            self.assertFalse((d.output / 'claude-usage-wait.json').exists())
             source = (HERE / 'driver.py').read_text()
             self.assertEqual(source.count('claude_limits('), 1)
 

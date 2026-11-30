@@ -16,6 +16,7 @@ Run: python3 -m pytest -q autoresearch/experiments/0267/test_integration.py (sev
 """
 import base64
 import copy
+import datetime
 import hashlib
 import io
 import json
@@ -455,9 +456,9 @@ def endpoints(request, timeout=None):
             login = json.loads(auth.read_bytes())
             login['tokens']['account_id'] = 'changed-after-check'
             auth.write_text(json.dumps(login))
-        note('usage.jsonl', dict(pid=os.getpid()))
+        note('usage.jsonl', dict(pid=os.getpid(), at=time.time()))
         if os.environ.pop('FAKE_429_ONCE', None):
-            raise urllib.error.HTTPError(url, 429, 'Too Many Requests', {}, None)
+            raise urllib.error.HTTPError(url, 429, 'Too Many Requests', {'Retry-After': '1'}, None)
         reset = '2026-11-12T00:00:00+00:00'  # the account's 2026-11-11 shape (O8): no five-hour window, a weekly
         # model limit, and entries that are no window (extra usage at its cap must not hold)
         week = None if consume('usage-no-seven-day') else {'utilization': 20, 'resets_at': reset}
@@ -711,7 +712,12 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(self.verdict(self.launch_fault)['status'], 'COMPLETE')
         self.assertEqual(sum(e['event'] == 'run' and e['cell'] == self.launch_fault for e in self.log('claude')), 2)
         holds = {lane: [e['reason'] for e in self.log(lane) if e['event'] == 'hold'] for lane in lanes}
-        self.assertTrue(any(r.startswith('Claude window check failed: HTTP Error 429') for r in holds['codex']), holds)
+        wait = json.loads((self.out / 'claude-usage-wait.json').read_text())
+        self.assertIn('Claude usage HTTP 429, not before ' + wait['not_before'], holds['codex'])
+        until = datetime.datetime.fromisoformat(wait['not_before']).timestamp()
+        reads = [r['at'] for r in self.fake_log('usage.jsonl') if r['pid'] in pids.values()]
+        self.assertFalse(any(until - 1 <= at < until for at in reads))
+        self.assertGreaterEqual(max(reads), until)
         self.assertEqual(sum(r.startswith('cell disk below the delivery floor: /cell has')
                              for lane in lanes for r in holds[lane]), 1, holds)
         self.assertEqual(sum(r == 'Claude window evidence unavailable: no seven-day window'

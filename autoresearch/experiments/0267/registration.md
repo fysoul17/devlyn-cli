@@ -70,3 +70,9 @@ Implementation commit `dfe1e46f8285cb63891112700c082c4d08202201` applies the gat
 ### Amendment 2 review record (2026-11-30)
 
 Reviewed read-only by GPT Astra 6 ultra and Grok 4.7 high, fresh sessions. Pass 1 on c18ae52c..02ef928d: Astra REVISE (the usage reading was matched by folder name alone and not bound to the copied login; the c095 exception accepted any amendment), Grok SHIP -> repair 9c4c404e. Pass 2: Grok SHIP; Astra REVISE H3 (a later c095 latch could be cleared with amendment-1.md) -> repair c605cf91, the last repair principle 4 allows (accepted for latch clearance and identity recovery; a ban on assessor regrading rejected: an assessor STOP is regraded from preserved evidence for every slot with no owner run). Pass 3 on c18ae52c..c605cf91: both SHIP. Open LOW (not fixed): a pool row without credentialSha256 approves whatever regular file is in its registered folder. Every check left all 47 verdict files unchanged. Operating note: the app's usage file was last written at 2026-11-29T20:00:04Z when the lanes restarted, so the 15-minute freshness rule holds the lanes until the app writes again.
+
+## Amendment 3 (2026-12-01)
+
+On 2026-11-30 both lanes held for about 3.5 hours while each retried the shared Claude usage endpoint every 60 seconds. The endpoint returned HTTP 429 and requested about 1,800 seconds between reads.
+
+A usage 429 holds both lanes until the UTC time specified by `Retry-After`. Both drivers share the deadline in the runtime output folder and check it before making a request. A delay in seconds runs from receipt of the 429. An HTTP date supplies the deadline directly. A missing or unreadable header gives a 15-minute wait. At expiry the next eligible readiness check reads usage again. [Incident and amendment](amendment-3.md)

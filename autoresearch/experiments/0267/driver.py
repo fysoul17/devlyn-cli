@@ -6,9 +6,11 @@ running lets it finish. So does stop(), and any other exception that ends a lane
 latch carries its text, so the other lane stops dispatching too."""
 from contextlib import ExitStack
 import datetime
+from email.utils import parsedate_to_datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 import uuid
 
 import importlib.util
@@ -40,6 +43,7 @@ ONCE = (LAUNCH_FAULT, MEMORY_KILL, ACCOUNT_FAULT)  # redispatched once per slot;
 AMENDED_SLOT = 'c095-F10-codex-B-r4'
 AMENDED_ACCOUNT_STOP = 'c927e9df87a05c6807d2d32960ebd4304cc5a38d187292af8937af48d96cfcb9'
 GIB = 2**30
+USAGE_HOLD = 'Claude usage HTTP 429, not before '
 # 4.3.36's delivery helper measures its target with shutil.disk_usage and refuses below max(10 GiB, 2% of the total).
 DISK_PROBE = "import json, shutil; print(json.dumps({p: shutil.disk_usage(p)._asdict() for p in ('/cell', '/tmp')}))"
 
@@ -98,6 +102,22 @@ def counted(windows):
     entries (feature codenames, extra usage) are no window."""
     return {name: value for name, value in windows.items()
             if name in ('seven_day', 'five_hour') or name.startswith('seven_day_')}
+
+
+def usage_retry_after(header):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    value = (header or '').strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            until = now + datetime.timedelta(seconds=int(value))
+        else:
+            until = parsedate_to_datetime(value)
+            if until.tzinfo is None:  # HTTP's asctime date is implicitly GMT
+                until = until.replace(tzinfo=datetime.timezone.utc)
+            until = until.astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
+        until = now + datetime.timedelta(minutes=15)
+    return dict(not_before=until.isoformat(), retry_after_seconds=max(0, math.ceil((until - now).total_seconds())))
 
 
 def exceeded(windows, caps):
@@ -237,6 +257,7 @@ class Driver:
         self.runtime = json.loads(self.runtime_path.read_text())
         self.output = Path(self.runtime['output'])
         self.output.mkdir(parents=True, exist_ok=True)
+        self.usage_wait_path = self.output / 'claude-usage-wait.json'
         self.lane = self.runtime['lane']
         if self.lane not in LANES:
             raise ValueError('lane must be null, claude or codex')
@@ -475,9 +496,21 @@ class Driver:
                 self.event('renewed', expiry=renewed['expires'])
         return renewed if renewed['expires'] - time.time() >= min_token_seconds else None
 
+    def usage_on_hold(self):
+        try:
+            until = json.loads(self.usage_wait_path.read_bytes())['not_before']
+        except FileNotFoundError:
+            return False
+        if datetime.datetime.now(datetime.timezone.utc) >= datetime.datetime.fromisoformat(until):
+            return False
+        self.event('hold', reason=USAGE_HOLD + until)
+        return True
+
     def ready(self, min_token_seconds=cell.MIN_TOKEN_SECONDS, slot=None, previous=None):
         self.approved_account = None
         self.approved_codex = None
+        if self.usage_on_hold():
+            return False
         free = shutil.disk_usage(self.output).free
         if free < cell.HEADROOM_BYTES:
             self.event('hold', reason=f'output volume has {free} bytes free, below {cell.HEADROOM_BYTES}')
@@ -511,11 +544,21 @@ class Driver:
         except ValueError as exc:
             self.event('hold', reason=str(exc))
             return False
-        try:
-            windows = counted(cell.claude_limits(self.runtime, snapshot['access_token']))
-        except (OSError, ValueError, KeyError) as exc:
-            self.event('hold', reason=f'Claude window check failed: {exc}')
-            return False
+        # Both lanes may have passed the first check. Serialize the usage read and publication of its deadline.
+        with open(self.renewal_lock, 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self.usage_on_hold():
+                return False
+            try:
+                windows = counted(cell.claude_limits(self.runtime, snapshot['access_token']))
+            except (OSError, ValueError, KeyError) as exc:
+                if isinstance(exc, HTTPError) and exc.code == 429:
+                    wait = usage_retry_after((exc.headers or {}).get('Retry-After'))
+                    replace(self.usage_wait_path, json.dumps(wait) + '\n')
+                    self.event('hold', reason=USAGE_HOLD + wait['not_before'])
+                else:
+                    self.event('hold', reason=f'Claude window check failed: {exc}')
+                return False
         if 'seven_day' not in windows:  # a read without it is a failed read, never a pass
             self.event('hold', reason='Claude window evidence unavailable: no seven-day window')
             return False
