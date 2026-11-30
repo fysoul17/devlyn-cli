@@ -46,6 +46,7 @@ AMENDED_ACCOUNT_STOP = 'c927e9df87a05c6807d2d32960ebd4304cc5a38d187292af8937af48
 GIB = 2**30
 USAGE_HOLD = 'Claude usage HTTP 429, not before '
 MAX_USAGE_WAIT = datetime.timedelta(hours=6)
+PEER_USAGE_DELAY = datetime.timedelta(seconds=120)
 # parsedate_to_datetime also accepts partial mail dates and ignores trailing text. Match a whole zoned HTTP date.
 HTTP_DATE = re.compile(
     r'(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} [A-Z][a-z]{2} [0-9]{4}'
@@ -296,7 +297,7 @@ class Driver:
         self.output = Path(self.runtime['output'])
         self.output.mkdir(parents=True, exist_ok=True)
         self.usage_wait_path = self.output / 'claude-usage-wait.json'
-        self.usage_not_before = None
+        self.usage_not_before = (None, False)  # retained UTC deadline, from this process's own 429
         self.lane = self.runtime['lane']
         if self.lane not in LANES:
             raise ValueError('lane must be null, claude or codex')
@@ -545,19 +546,27 @@ class Driver:
             except (OSError, ValueError):
                 self.state['current'] = dict(event=kind, reason=reason, diagnostic='event file and stderr unavailable')
 
-    def usage_on_hold(self):
-        now = datetime.datetime.now(datetime.timezone.utc)
-        until = self.usage_not_before
+    def read_usage_deadline(self, now):
         try:
-            shared = shared_usage_deadline(self.usage_wait_path, now)
+            return shared_usage_deadline(self.usage_wait_path, now)
         except FileNotFoundError:
             pass  # normal before the first 429
         except OSError:
             self.usage_event('usage_wait_ignored', 'wait file unreadable')
         except (ValueError, TypeError, KeyError, RecursionError):
             self.usage_event('usage_wait_ignored', 'invalid wait file')
-        else:
-            until = max(until, shared) if until else shared
+        return None
+
+    def usage_on_hold(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        shared = self.read_usage_deadline(now)
+        until, receiver = self.usage_not_before
+        if until and until - now > MAX_USAGE_WAIT:
+            # A backward clock step can put a previously accepted local deadline beyond the bound.
+            until = now + MAX_USAGE_WAIT
+            self.usage_not_before = until, receiver
+        if shared and (until is None or shared > until or (shared == until and not receiver)):
+            until = shared + PEER_USAGE_DELAY
         if until and until > now:
             self.usage_event('hold', USAGE_HOLD + until.isoformat())
             return True
@@ -565,15 +574,25 @@ class Driver:
 
     def hold_usage(self, headers):
         received = datetime.datetime.now(datetime.timezone.utc)
-        self.usage_not_before = usage_deadline(headers, received)
-        stamp = self.usage_not_before.isoformat()
-        wait = dict(not_before=stamp, retry_after_seconds=math.ceil((self.usage_not_before - received).total_seconds()))
-        reason = USAGE_HOLD + stamp
+        until = usage_deadline(headers, received)
+        receiver = True
+        diagnostic = ''
         try:
-            replace(self.usage_wait_path, json.dumps(wait) + '\n')
+            # Serialize only the read/replace pair after a 429, using the registered host check lock.
+            with open(self.runtime['check_lock'], 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                shared = self.read_usage_deadline(datetime.datetime.now(datetime.timezone.utc))
+                if shared and shared >= until:
+                    until, receiver = shared, False
+                else:
+                    seconds = math.ceil((until - received).total_seconds())
+                    wait = dict(not_before=until.isoformat(), retry_after_seconds=seconds)
+                    replace(self.usage_wait_path, json.dumps(wait) + '\n')
         except OSError:
-            reason += ' (wait file write failed)'
-        self.usage_event('hold', reason)
+            diagnostic = ' (wait file write failed)'
+        self.usage_not_before = until, receiver
+        retry = until if receiver else until + PEER_USAGE_DELAY
+        self.usage_event('hold', USAGE_HOLD + retry.isoformat() + diagnostic)
 
     def ready(self, min_token_seconds=cell.MIN_TOKEN_SECONDS, slot=None, previous=None):
         self.approved_account = None

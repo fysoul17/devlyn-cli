@@ -693,11 +693,15 @@ def test_usage_429_shared_wait(tmp_path, values, delay, seconds):
         assert usage.call_count == profile.call_count == 1
         wait = (claude.output / 'claude-usage-wait.json').read_text()
         assert json.loads(wait) == dict(not_before=deadline, retry_after_seconds=seconds)
+        peer_retry = until + datetime.timedelta(seconds=120)
+        peer_reason = driver.USAGE_HOLD + peer_retry.isoformat()
+        assert [e['reason'] for e in events(tmp_path, 'claude')] == [driver.USAGE_HOLD + deadline, peer_reason]
+        assert [e['reason'] for e in events(tmp_path, 'codex')] == [peer_reason]
         for d in (claude, codex):
-            holds = events(tmp_path, d.lane)
-            assert all(e['event'] == 'hold' and deadline in e['reason'] for e in holds)
             assert 'private-' not in d.log_path.read_text() + d.status_path.read_text() + wait
         clock.now.return_value = until
+        assert not codex.ready()
+        clock.now.return_value = peer_retry
         assert codex.ready()
         assert usage.call_count == profile.call_count == 2
     claude.lock.close()
@@ -798,10 +802,10 @@ def test_receiver_keeps_its_usage_deadline(tmp_path, fault, capsys):
 @pytest.mark.parametrize('profile_fails', [False, True])
 def test_peer_publishes_during_profile_request(tmp_path, profile_fails):
     d = lane(tmp_path, 'claude')
-    deadline = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)).isoformat()
+    deadline = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
 
     def profile(_runtime):
-        driver.replace(d.usage_wait_path, json.dumps({'not_before': deadline}))
+        driver.replace(d.usage_wait_path, json.dumps({'not_before': deadline.isoformat()}))
         if profile_fails:
             raise OSError('fixture profile failed')
         return snapshot(20000)
@@ -810,8 +814,97 @@ def test_peer_publishes_during_profile_request(tmp_path, profile_fails):
             mock.patch.object(driver.cell, 'claude_limits') as usage:
         assert not d.ready()
         usage.assert_not_called()
-    assert events(tmp_path, 'claude')[-1]['reason'] == driver.USAGE_HOLD + deadline
+    retry = deadline + datetime.timedelta(seconds=120)
+    assert events(tmp_path, 'claude')[-1]['reason'] == driver.USAGE_HOLD + retry.isoformat()
     d.lock.close()
+
+
+@pytest.mark.parametrize('renewed', [False, True])
+def test_shorter_429_keeps_longer_published_wait(tmp_path, renewed):
+    first, second = lane(tmp_path, 'claude'), lane(tmp_path, 'codex')
+    start = datetime.datetime.now(datetime.timezone.utc)
+    deadline = start + datetime.timedelta(seconds=1800)
+    with mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock:
+        clock.now.return_value = start
+        first.hold_usage({'Retry-After': '1800'})
+        published = first.usage_wait_path.read_bytes()
+        clock.now.return_value = start + datetime.timedelta(seconds=1)
+        second.hold_usage({'Retry-After': '60'})  # response from a request already in flight
+        assert second.usage_wait_path.read_bytes() == published
+        clock.now.return_value = deadline
+        assert not first.usage_on_hold()
+        assert second.usage_on_hold()
+        if renewed:
+            first.hold_usage({'Retry-After': '120'})  # coincides with the second lane's original retry
+            clock.now.return_value += datetime.timedelta(seconds=120)
+            assert not first.usage_on_hold()
+            assert second.usage_on_hold()
+            clock.now.return_value += datetime.timedelta(seconds=120)
+            assert not second.usage_on_hold()
+        else:
+            second.usage_wait_path.unlink()
+            clock.now.return_value = deadline - datetime.timedelta(microseconds=1)
+            assert second.usage_on_hold()
+    first.lock.close()
+    second.lock.close()
+
+
+def test_clock_step_bounds_receiver_memory(tmp_path):
+    d = lane(tmp_path, 'codex')
+    start = datetime.datetime.now(datetime.timezone.utc)
+    with mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock:
+        clock.now.return_value = start
+        d.hold_usage({'Retry-After': '21600'})
+        d.usage_wait_path.unlink()
+        clock.now.return_value = start - datetime.timedelta(hours=1)
+        assert d.usage_on_hold()
+        clock.now.return_value += datetime.timedelta(hours=6)
+        assert not d.usage_on_hold()
+    d.lock.close()
+
+
+def check_peer_retry(root, stamp):
+    start = datetime.datetime.fromisoformat(stamp)
+    peer = lane(root, 'codex')
+    with mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock, host(), \
+            mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
+            mock.patch.object(driver.cell, 'claude_limits', return_value=WINDOWS) as usage:
+        for seconds in (0, 1800, 1919.999999):
+            clock.now.return_value = start + datetime.timedelta(seconds=seconds)
+            assert not peer.ready()
+            usage.assert_not_called()
+        clock.now.return_value = start + datetime.timedelta(seconds=1920)
+        assert peer.ready()
+        usage.assert_called_once()
+    peer.lock.close()
+
+
+def test_receiver_and_peer_retry_120_seconds_apart(tmp_path):
+    ctx = multiprocessing.get_context('spawn')
+    start = datetime.datetime.now(datetime.timezone.utc)
+    peer = ctx.Process(target=check_peer_retry, args=(tmp_path, start.isoformat()))
+    receiver = lane(tmp_path, 'claude')
+    try:
+        limited = urllib.error.HTTPError('fixture', 429, 'fixture', {'Retry-After': '1800'}, None)
+        with mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock, host(), \
+                mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
+                mock.patch.object(driver.cell, 'claude_limits', side_effect=[limited, WINDOWS]) as usage:
+            clock.now.return_value = start
+            assert not receiver.ready()
+            peer.start()
+            clock.now.return_value += datetime.timedelta(seconds=1799.999999)
+            assert not receiver.ready()
+            usage.assert_called_once()
+            clock.now.return_value = start + datetime.timedelta(seconds=1800)
+            assert receiver.ready()
+            assert usage.call_count == 2
+        peer.join(20)
+        assert peer.exitcode == 0
+    finally:
+        if peer.is_alive():
+            peer.terminate()
+            peer.join()
+        receiver.lock.close()
 
 
 def receive_simultaneous_429(root, name, arrived):
@@ -819,7 +912,8 @@ def receive_simultaneous_429(root, name, arrived):
 
     def limited(*_):
         arrived.wait(timeout=10)  # both requests are in flight before either lane receives its 429
-        raise urllib.error.HTTPError('fixture', 429, 'private-provider-text', {'Retry-After': '1800'}, None)
+        delay = '1800' if name == 'claude' else '60'
+        raise urllib.error.HTTPError('fixture', 429, 'private-provider-text', {'Retry-After': delay}, None)
 
     with host(), mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
             mock.patch.object(driver.cell, 'claude_limits', side_effect=limited) as usage:

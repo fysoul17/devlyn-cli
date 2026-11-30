@@ -713,17 +713,19 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(sum(e['event'] == 'run' and e['cell'] == self.launch_fault for e in self.log('claude')), 2)
         holds = {lane: [e['reason'] for e in self.log(lane) if e['event'] == 'hold'] for lane in lanes}
         wait = json.loads((self.out / 'claude-usage-wait.json').read_text())
-        reason = 'Claude usage HTTP 429, not before ' + wait['not_before']
-        self.assertIn(reason, holds['codex'])
         self.assertEqual(wait['retry_after_seconds'], 60)
-        until = datetime.datetime.fromisoformat(wait['not_before']).timestamp()
+        deadline = datetime.datetime.fromisoformat(wait['not_before'])
         for lane, pid in pids.items():
+            retry = deadline if lane == 'codex' else deadline + datetime.timedelta(seconds=120)
+            reason = 'Claude usage HTTP 429, not before ' + retry.isoformat()
             reads = [r['at'] for r in self.fake_log('usage.jsonl') if r['pid'] == pid]
             observed = [e['at'] for e in self.log(lane) if e.get('reason') == reason]
-            if observed:  # a request already in flight can finish before the peer observes the hold
+            if lane == 'codex':
+                self.assertTrue(observed)
+            if observed:  # the peer can already be running a cell when the receiver publishes
                 first_hold = datetime.datetime.fromisoformat(observed[0]).timestamp()
-                self.assertFalse(any(first_hold <= at < until for at in reads))
-            self.assertGreaterEqual(max(reads), until)
+                self.assertFalse(any(first_hold <= at < retry.timestamp() for at in reads))
+            self.assertGreaterEqual(max(reads), retry.timestamp())
         self.assertEqual(sum(r.startswith('cell disk below the delivery floor: /cell has')
                              for lane in lanes for r in holds[lane]), 1, holds)
         self.assertEqual(sum(r == 'Claude window evidence unavailable: no seven-day window'
