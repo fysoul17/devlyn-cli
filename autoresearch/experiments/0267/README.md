@@ -27,6 +27,8 @@ From the reviewed worktree set `X=autoresearch/experiments/0267` and `R=~/.local
 
     **Changing the Codex login (host).** Between cells, while both lanes are stopped, set `codex_auth` in all three files (`$R/runtime-smoke.json`, `$R/runtime-claude.json` and `$R/runtime-codex.json`) to the same absolute pool `auth.json` path, or JSON `null` for the host default. Verify the three values agree before restarting steps 16 and 17. For the measured c095 latch, clear the Codex lane with `$X/amendment-2.md` in step 18. Both lanes require a live Codex weekly reading at most 15 minutes old and below 95% used. Each verdict records its login fingerprint.
 
+    **Claude usage holds.** Leave `$R/output/claude-usage-wait.json` in place for the peer lane. After a 429, the receiving process keeps its UTC deadline in memory even if the file is removed or edited. An invalid or unreadable file produces a `usage_wait_ignored` event. At expiry each eligible lane checks usage again.
+
 19. **Docker** After the last cell, with no cell running, the D3 witnesses (steps 19-21 may run at once): `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all D3`
 20. **Docker** The D4 witnesses: `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all D4`
 21. **Docker** The F10 witnesses: `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all F10`

@@ -76,3 +76,5 @@ Reviewed read-only by GPT Astra 6 ultra and Grok 4.7 high, fresh sessions. Pass 
 On 2026-11-30 both lanes held for about 3.5 hours while each retried the shared Claude usage endpoint every 60 seconds. The endpoint returned HTTP 429 and requested about 1,800 seconds between reads.
 
 A usage 429 holds both lanes until the UTC time specified by `Retry-After`. Both drivers share the deadline in the runtime output folder and check it before making a request. A delay in seconds runs from receipt of the 429. An HTTP date supplies the deadline directly. A missing or unreadable header gives a 15-minute wait. At expiry the next eligible readiness check reads usage again. [Incident and amendment](amendment-3.md)
+
+Repair 1 (2026-12-01) bounds the longest valid delay to 60 seconds through 6 hours and requires a timezone-aware HTTP date. The receiving lane retains the deadline in memory. A peer with a missing or faulty shared file uses the ordinary readiness checks. Eligible lanes may read concurrently.

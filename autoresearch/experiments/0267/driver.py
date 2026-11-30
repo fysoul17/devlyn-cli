@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -44,6 +45,12 @@ AMENDED_SLOT = 'c095-F10-codex-B-r4'
 AMENDED_ACCOUNT_STOP = 'c927e9df87a05c6807d2d32960ebd4304cc5a38d187292af8937af48d96cfcb9'
 GIB = 2**30
 USAGE_HOLD = 'Claude usage HTTP 429, not before '
+MAX_USAGE_WAIT = datetime.timedelta(hours=6)
+# parsedate_to_datetime also accepts partial mail dates and ignores trailing text. Match a whole zoned HTTP date.
+HTTP_DATE = re.compile(
+    r'(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} [A-Z][a-z]{2} [0-9]{4}'
+    r'|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), [0-9]{2}-[A-Z][a-z]{2}-(?P<year>[0-9]{2}))'
+    r' [0-9]{2}:[0-9]{2}:[0-9]{2} GMT')
 # 4.3.36's delivery helper measures its target with shutil.disk_usage and refuses below max(10 GiB, 2% of the total).
 DISK_PROBE = "import json, shutil; print(json.dumps({p: shutil.disk_usage(p)._asdict() for p in ('/cell', '/tmp')}))"
 
@@ -104,20 +111,51 @@ def counted(windows):
             if name in ('seven_day', 'five_hour') or name.startswith('seven_day_')}
 
 
-def usage_retry_after(header):
-    now = datetime.datetime.now(datetime.timezone.utc)
-    value = (header or '').strip()
-    try:
+def usage_deadline(headers, now):
+    delays = []
+    for key, value in (headers or {}).items():  # HTTPMessage.items() preserves duplicate field lines
+        if key.lower() != 'retry-after' or not isinstance(value, str):
+            continue
+        value = value.strip(' \t')
         if value.isascii() and value.isdecimal():
-            until = now + datetime.timedelta(seconds=int(value))
-        else:
-            until = parsedate_to_datetime(value)
-            if until.tzinfo is None:  # HTTP's asctime date is implicitly GMT
-                until = until.replace(tzinfo=datetime.timezone.utc)
-            until = until.astimezone(datetime.timezone.utc)
-    except (ValueError, OverflowError):
-        until = now + datetime.timedelta(minutes=15)
-    return dict(not_before=until.isoformat(), retry_after_seconds=max(0, math.ceil((until - now).total_seconds())))
+            delays.append(float(value))  # even an overflowing decimal (+inf) clamps to six hours below
+            continue
+        match = HTTP_DATE.fullmatch(value)
+        if match:
+            try:
+                until = parsedate_to_datetime(value)
+                if match['year']:  # RFC 850 uses a rolling 50-year window, the mail parser a fixed century pivot
+                    year = now.year + 50 - (now.year + 50 - int(match['year'])) % 100
+                    until = until.replace(year=year)
+                    if year == now.year + 50 and until.timetuple()[1:6] > now.timetuple()[1:6]:
+                        until = until.replace(year=year - 100)
+                if until.tzinfo is not None:
+                    delays.append((until - now).total_seconds())
+            except (ValueError, OverflowError):
+                continue
+    delay = min(MAX_USAGE_WAIT.total_seconds(), max(60, max(delays, default=900)))
+    return now + datetime.timedelta(seconds=delay)
+
+
+def shared_usage_deadline(path, now):
+    def invalid_constant(_):
+        raise ValueError  # json.loads otherwise accepts NaN and infinities
+
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError
+        raw = os.read(fd, 4097)  # also bound a regular file growing after fstat
+    finally:
+        os.close(fd)
+    if len(raw) > 4096:
+        raise ValueError
+    stamp = json.loads(raw.decode('utf-8'), parse_constant=invalid_constant)['not_before']
+    until = datetime.datetime.fromisoformat(stamp)
+    if until.tzinfo != datetime.timezone.utc or until.isoformat() != stamp or until - now > MAX_USAGE_WAIT:
+        raise ValueError
+    return until
 
 
 def exceeded(windows, caps):
@@ -258,6 +296,7 @@ class Driver:
         self.output = Path(self.runtime['output'])
         self.output.mkdir(parents=True, exist_ok=True)
         self.usage_wait_path = self.output / 'claude-usage-wait.json'
+        self.usage_not_before = None
         self.lane = self.runtime['lane']
         if self.lane not in LANES:
             raise ValueError('lane must be null, claude or codex')
@@ -496,15 +535,45 @@ class Driver:
                 self.event('renewed', expiry=renewed['expires'])
         return renewed if renewed['expires'] - time.time() >= min_token_seconds else None
 
-    def usage_on_hold(self):
+    def usage_event(self, kind, reason):
+        """Keep the hold observable even if the output volume cannot publish the event."""
         try:
-            until = json.loads(self.usage_wait_path.read_bytes())['not_before']
+            self.event(kind, reason=reason)
+        except (OSError, UnicodeError):
+            try:
+                print(f'{kind}: {reason} (event file unavailable)', file=sys.stderr)
+            except (OSError, ValueError):
+                self.state['current'] = dict(event=kind, reason=reason, diagnostic='event file and stderr unavailable')
+
+    def usage_on_hold(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        until = self.usage_not_before
+        try:
+            shared = shared_usage_deadline(self.usage_wait_path, now)
         except FileNotFoundError:
-            return False
-        if datetime.datetime.now(datetime.timezone.utc) >= datetime.datetime.fromisoformat(until):
-            return False
-        self.event('hold', reason=USAGE_HOLD + until)
-        return True
+            pass  # normal before the first 429
+        except OSError:
+            self.usage_event('usage_wait_ignored', 'wait file unreadable')
+        except (ValueError, TypeError, KeyError, RecursionError):
+            self.usage_event('usage_wait_ignored', 'invalid wait file')
+        else:
+            until = max(until, shared) if until else shared
+        if until and until > now:
+            self.usage_event('hold', USAGE_HOLD + until.isoformat())
+            return True
+        return False
+
+    def hold_usage(self, headers):
+        received = datetime.datetime.now(datetime.timezone.utc)
+        self.usage_not_before = usage_deadline(headers, received)
+        stamp = self.usage_not_before.isoformat()
+        wait = dict(not_before=stamp, retry_after_seconds=math.ceil((self.usage_not_before - received).total_seconds()))
+        reason = USAGE_HOLD + stamp
+        try:
+            replace(self.usage_wait_path, json.dumps(wait) + '\n')
+        except OSError:
+            reason += ' (wait file write failed)'
+        self.usage_event('hold', reason)
 
     def ready(self, min_token_seconds=cell.MIN_TOKEN_SECONDS, slot=None, previous=None):
         self.approved_account = None
@@ -518,7 +587,8 @@ class Driver:
         try:
             snapshot = credential(self.runtime)
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
-            self.event('hold', reason=f'credential snapshot failed: {exc}')
+            if not self.usage_on_hold():  # a peer can publish during the profile request
+                self.event('hold', reason=f'credential snapshot failed: {exc}')
             return False
         remaining = snapshot['expires'] - time.time()
         if remaining < min_token_seconds:
@@ -539,26 +609,21 @@ class Driver:
         except (OSError, ValueError, RecursionError):
             self.event('hold', reason='Codex login selection unreadable: runtime file')
             return False
+        if self.usage_on_hold():
+            return False
         try:
             codex = approved_codex_login(current_runtime)
         except ValueError as exc:
             self.event('hold', reason=str(exc))
             return False
-        # Both lanes may have passed the first check. Serialize the usage read and publication of its deadline.
-        with open(self.renewal_lock, 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if self.usage_on_hold():
-                return False
-            try:
-                windows = counted(cell.claude_limits(self.runtime, snapshot['access_token']))
-            except (OSError, ValueError, KeyError) as exc:
-                if isinstance(exc, HTTPError) and exc.code == 429:
-                    wait = usage_retry_after((exc.headers or {}).get('Retry-After'))
-                    replace(self.usage_wait_path, json.dumps(wait) + '\n')
-                    self.event('hold', reason=USAGE_HOLD + wait['not_before'])
-                else:
-                    self.event('hold', reason=f'Claude window check failed: {exc}')
-                return False
+        try:
+            windows = counted(cell.claude_limits(self.runtime, snapshot['access_token']))
+        except (OSError, ValueError, KeyError) as exc:
+            if isinstance(exc, HTTPError) and exc.code == 429:
+                self.hold_usage(exc.headers)
+            else:
+                self.event('hold', reason=f'Claude window check failed: {exc}')
+            return False
         if 'seven_day' not in windows:  # a read without it is a failed read, never a pass
             self.event('hold', reason='Claude window evidence unavailable: no seven-day window')
             return False

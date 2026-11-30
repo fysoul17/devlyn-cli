@@ -1,14 +1,16 @@
 """Offline tests for 0267's schedule and two-lane driver. driver.py runs from a temp copy beside the fake
 fixtures/driver/run_cell.py, so no Docker, keychain, network or model is touched."""
-from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime
+from email.message import Message
 import importlib.util
 import inspect
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -652,16 +654,30 @@ class Renewal(unittest.TestCase):
                              [('hold', 'renewal needs owner')])
 
 
-@pytest.mark.parametrize(('header', 'deadline', 'seconds'), [
-    ('1800', '2026-11-30T13:40:00.500000+00:00', 1800),
-    ('Mon, 30 Nov 2026 13:40:00 GMT', '2026-11-30T13:40:00+00:00', 1800),
-    (None, '2026-11-30T13:25:00.500000+00:00', 900),
-    ('private-garbage', '2026-11-30T13:25:00.500000+00:00', 900)])
-def test_usage_429_shared_wait(tmp_path, header, deadline, seconds):
+@pytest.mark.parametrize(('values', 'delay', 'seconds'), [
+    (['1800'], 1800, 1800),
+    (['Mon, 30 Nov 2026 13:40:00 GMT'], 1799.5, 1800),
+    (['Monday, 30-Nov-26 13:40:00 GMT'], 1799.5, 1800),
+    (['Wednesday, 01-Jan-70 00:00:00 GMT'], 21600, 21600),
+    (['Mon Nov 30 13:40:00 2026'], 900, 900),
+    (['Mon, 30 Nov 2026 13:40:00 XYZ'], 900, 900),
+    (['Mon, 30 Nov 2026 13:40:00 GMT private-junk'], 900, 900),
+    (['0', '1800'], 1800, 1800),
+    (['1800', 'private-junk', '0'], 1800, 1800),
+    (['0'], 60, 60),
+    (['Sun, 29 Nov 2026 13:40:00 GMT'], 60, 60),
+    pytest.param(['9' * 5000], 21600, 21600, id='huge-decimal'),
+    (['１８００'], 900, 900),
+    ([], 900, 900),
+    (['private-garbage'], 900, 900)])
+def test_usage_429_shared_wait(tmp_path, values, delay, seconds):
     claude, codex = lane(tmp_path, 'claude'), lane(tmp_path, 'codex')
     start = datetime.datetime.fromisoformat('2026-11-30T13:10:00.500000+00:00')
-    until = datetime.datetime.fromisoformat(deadline)
-    headers = {'Retry-After': header} if header is not None else {}
+    until = start + datetime.timedelta(seconds=delay)
+    deadline = until.isoformat()
+    headers = Message()
+    for value in values:
+        headers['retry-after'] = value
     limited = urllib.error.HTTPError('fixture', 429, 'private-error-text', headers, None)
     login = dict(snapshot(20000), access_token='private-access-token')
     with mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock, host(), \
@@ -688,22 +704,152 @@ def test_usage_429_shared_wait(tmp_path, header, deadline, seconds):
     codex.lock.close()
 
 
-def test_overlapping_ready_calls_share_the_first_429(tmp_path):
-    lanes = [lane(tmp_path, name) for name in ('claude', 'codex')]
-    arrived = threading.Barrier(2)
+@pytest.mark.parametrize('case', [
+    'empty', 'truncated', 'non-json', 'non-utf8', 'non-object', 'missing key', 'wrong type', 'deep nesting',
+    'naive', 'non-canonical', 'non-UTC', 'far future', 'directory', 'fifo', 'symlink', 'oversized', 'unreadable',
+    'non-json constant'])
+def test_hostile_usage_wait_file(tmp_path, case, monkeypatch):
+    d = lane(tmp_path, 'claude')
+    path = d.usage_wait_path
+    stamp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=15)).isoformat()
+    valid = json.dumps({'not_before': stamp}).encode()
+    files = {'empty': b'', 'truncated': b'{"not_before":', 'non-json': b'private-junk', 'non-utf8': b'\xff',
+             'non-object': b'[]', 'missing key': b'{"private-key": 0}', 'wrong type': b'{"not_before": 0}',
+             'deep nesting': b'[' * 1500 + b']' * 1500, 'naive': valid.replace(b'+00:00', b''),
+             'non-canonical': valid.replace(b'T', b' '), 'non-UTC': valid.replace(b'+00:00', b'+01:00'),
+             'far future': b'{"not_before":"9999-01-01T00:00:00+00:00"}', 'oversized': valid.ljust(4097),
+             'non-json constant': valid[:-1] + b', "extra": NaN}'}
+    if case == 'directory':
+        path.mkdir()
+    elif case == 'fifo':
+        os.mkfifo(path)
+    elif case == 'symlink':
+        target = tmp_path / 'valid-wait'
+        target.write_bytes(valid)
+        path.symlink_to(target)
+    elif case == 'unreadable':
+        path.write_bytes(valid)
+        real_open = os.open
 
-    def credential(_runtime):
-        arrived.wait(timeout=5)  # both lanes started readiness before either received a 429
+        def deny_wait(file, *args, **kwargs):
+            if file == path:
+                raise PermissionError('private-error-text')
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(os, 'open', deny_wait)
+    else:
+        path.write_bytes(files[case])
+
+    def blocked(*_):
+        pytest.fail('wait file blocked readiness')
+
+    previous = signal.signal(signal.SIGALRM, blocked)
+    try:
+        signal.alarm(5)
+        with host(), mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
+                mock.patch.object(driver.cell, 'claude_limits', return_value=WINDOWS) as usage:
+            assert d.ready()
+            usage.assert_called_once()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+        d.lock.close()
+    faults = events(tmp_path, 'claude')
+    assert faults and all(e['event'] == 'usage_wait_ignored' and e['reason'] in
+                          ('invalid wait file', 'wait file unreadable') for e in faults)
+    assert not latched(tmp_path, 'claude')
+    assert 'private-' not in d.status_path.read_text() + d.log_path.read_text()
+
+
+@pytest.mark.parametrize('fault', ['deleted', 'edited', 'write failed', 'event files also unavailable'])
+def test_receiver_keeps_its_usage_deadline(tmp_path, fault, capsys):
+    d = lane(tmp_path, 'codex')
+    start = datetime.datetime.now(datetime.timezone.utc)
+    until = start + datetime.timedelta(minutes=30)
+    limited = urllib.error.HTTPError('fixture', 429, 'private-provider-text', {'Retry-After': '1800'}, None)
+    if fault == 'write failed':
+        d.usage_wait_path.mkdir()  # real os.replace fails
+    with host() as patches, mock.patch.object(driver.datetime, 'datetime', wraps=datetime.datetime) as clock, \
+            mock.patch.object(driver, 'credential', return_value=snapshot(20000)) as profile, \
+            mock.patch.object(driver.cell, 'claude_limits', side_effect=[limited, WINDOWS]) as usage:
+        clock.now.return_value = start
+        if fault == 'event files also unavailable':
+            patches.enter_context(mock.patch.object(driver, 'replace', side_effect=OSError('private-io-error')))
+        assert not d.ready()
+        reason = driver.USAGE_HOLD + until.isoformat()
+        if fault == 'event files also unavailable':
+            assert capsys.readouterr().err == f'hold: {reason} (wait file write failed) (event file unavailable)\n'
+        elif fault == 'write failed':
+            assert events(tmp_path, 'codex')[-1]['reason'] == reason + ' (wait file write failed)'
+        elif fault == 'deleted':
+            d.usage_wait_path.unlink()
+        else:
+            d.usage_wait_path.write_text(json.dumps({'not_before': start.isoformat()}))
+        clock.now.return_value = until - datetime.timedelta(microseconds=1)
+        assert not d.ready()
+        assert profile.call_count == usage.call_count == 1
+        clock.now.return_value = until
+        assert d.ready()
+        assert profile.call_count == usage.call_count == 2
+    assert not latched(tmp_path, 'codex')
+    d.lock.close()
+
+
+@pytest.mark.parametrize('profile_fails', [False, True])
+def test_peer_publishes_during_profile_request(tmp_path, profile_fails):
+    d = lane(tmp_path, 'claude')
+    deadline = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)).isoformat()
+
+    def profile(_runtime):
+        driver.replace(d.usage_wait_path, json.dumps({'not_before': deadline}))
+        if profile_fails:
+            raise OSError('fixture profile failed')
         return snapshot(20000)
 
-    limited = urllib.error.HTTPError('fixture', 429, 'Too Many Requests', {'Retry-After': '1800'}, None)
-    with host(), mock.patch.object(driver, 'credential', side_effect=credential), \
-            mock.patch.object(driver.cell, 'claude_limits', side_effect=limited) as usage, ThreadPoolExecutor(2) as pool:
-        assert list(pool.map(driver.Driver.ready, lanes)) == [False, False]
+    with host(), mock.patch.object(driver, 'credential', side_effect=profile), \
+            mock.patch.object(driver.cell, 'claude_limits') as usage:
+        assert not d.ready()
+        usage.assert_not_called()
+    assert events(tmp_path, 'claude')[-1]['reason'] == driver.USAGE_HOLD + deadline
+    d.lock.close()
+
+
+def receive_simultaneous_429(root, name, arrived):
+    d = lane(root, name)
+
+    def limited(*_):
+        arrived.wait(timeout=10)  # both requests are in flight before either lane receives its 429
+        raise urllib.error.HTTPError('fixture', 429, 'private-provider-text', {'Retry-After': '1800'}, None)
+
+    with host(), mock.patch.object(driver, 'credential', return_value=snapshot(20000)), \
+            mock.patch.object(driver.cell, 'claude_limits', side_effect=limited) as usage:
+        assert not d.ready()
+        assert not d.ready()
         usage.assert_called_once()
-    assert lanes[0].state['current']['reason'] == lanes[1].state['current']['reason']
-    for d in lanes:
-        d.lock.close()
+    d.lock.close()
+
+
+def test_two_processes_can_read_usage_without_a_lock(tmp_path):
+    ctx = multiprocessing.get_context('spawn')
+    arrived = ctx.Barrier(2)
+    (tmp_path / 'renewal.lock').mkdir()  # unusable for locking, irrelevant with a fresh credential
+    processes = [ctx.Process(target=receive_simultaneous_429, args=(tmp_path, name, arrived))
+                 for name in ('claude', 'codex')]
+    try:
+        for p in processes:
+            p.start()
+        for p in processes:
+            p.join(20)
+            assert p.exitcode == 0
+    finally:
+        for p in processes:
+            if p.is_alive():
+                p.terminate()
+                p.join()
+    wait = json.loads((tmp_path / 'output/claude-usage-wait.json').read_text())
+    assert wait['retry_after_seconds'] == 1800
+    reasons = {events(tmp_path, name)[0]['reason'] for name in ('claude', 'codex')}
+    assert driver.USAGE_HOLD + wait['not_before'] in reasons
 
 
 class Guards(unittest.TestCase):

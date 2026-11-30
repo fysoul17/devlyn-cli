@@ -507,7 +507,7 @@ def launch(args):
     subprocess.Popen.wait = wait
     urllib.request.urlopen = endpoints
     real_sleep = time.sleep
-    time.sleep = lambda seconds: real_sleep(min(seconds, .01))
+    time.sleep = lambda seconds: real_sleep(.25 if seconds == 60 else min(seconds, .01))
     shutil_module.disk_usage = lambda path: usage(460 * GIB, 360 * GIB, 100 * GIB)
     atexit.register(dump)
     sys.addaudithook(hook)
@@ -713,11 +713,17 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(sum(e['event'] == 'run' and e['cell'] == self.launch_fault for e in self.log('claude')), 2)
         holds = {lane: [e['reason'] for e in self.log(lane) if e['event'] == 'hold'] for lane in lanes}
         wait = json.loads((self.out / 'claude-usage-wait.json').read_text())
-        self.assertIn('Claude usage HTTP 429, not before ' + wait['not_before'], holds['codex'])
+        reason = 'Claude usage HTTP 429, not before ' + wait['not_before']
+        self.assertIn(reason, holds['codex'])
+        self.assertEqual(wait['retry_after_seconds'], 60)
         until = datetime.datetime.fromisoformat(wait['not_before']).timestamp()
-        reads = [r['at'] for r in self.fake_log('usage.jsonl') if r['pid'] in pids.values()]
-        self.assertFalse(any(until - 1 <= at < until for at in reads))
-        self.assertGreaterEqual(max(reads), until)
+        for lane, pid in pids.items():
+            reads = [r['at'] for r in self.fake_log('usage.jsonl') if r['pid'] == pid]
+            observed = [e['at'] for e in self.log(lane) if e.get('reason') == reason]
+            if observed:  # a request already in flight can finish before the peer observes the hold
+                first_hold = datetime.datetime.fromisoformat(observed[0]).timestamp()
+                self.assertFalse(any(first_hold <= at < until for at in reads))
+            self.assertGreaterEqual(max(reads), until)
         self.assertEqual(sum(r.startswith('cell disk below the delivery floor: /cell has')
                              for lane in lanes for r in holds[lane]), 1, holds)
         self.assertEqual(sum(r == 'Claude window evidence unavailable: no seven-day window'
@@ -800,6 +806,10 @@ class Rehearsal(unittest.TestCase):
         targets = {lane: {dst for _, dst in audit['renamed']} for lane, audit in audits.items()}
         self.assertEqual(targets['claude'] & targets['codex'], set())
         self.assertIn(str(self.out / 'driver-status-claude.json'), targets['claude'])
+        wait_path = self.out / 'claude-usage-wait.json'
+        self.assertEqual([Path(src).parent for src, dst in audits['codex']['renamed'] if dst == str(wait_path)],
+                         [self.out])
+        self.assertNotIn(str(wait_path), audits['codex']['written'])
 
         # 3. The lane rehearsal (DESIGN Q8 b): both lane drivers run rehearsal.tsv at once, each only its own rows.
         lanes = {lane: self.driver(lane, HERE / 'rehearsal.tsv') for lane in ('claude', 'codex')}
