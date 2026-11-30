@@ -108,6 +108,18 @@
         "length": 3823,
         "sha256": "b8afbb73fb27c01544b411c90242bdfcfaf2537907a943270540cbcdfe2bf148"
       }
+    },
+    {
+      "versions": [
+        "4.3.36"
+      ],
+      "length": 5398,
+      "sha256": "5e6fdd9e66242296b9a1e069a37798a19277adad4a788c08b6b94941973f33be",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 5203,
+        "sha256": "774f2a28ca83b0d6fa41a69733995f5921020e4fa37ac528d85a045a8e701b37"
+      }
     }
   ],
   "CLAUDE.md": [
@@ -219,6 +231,18 @@
         "length": 3823,
         "sha256": "b8afbb73fb27c01544b411c90242bdfcfaf2537907a943270540cbcdfe2bf148"
       }
+    },
+    {
+      "versions": [
+        "4.3.36"
+      ],
+      "length": 5398,
+      "sha256": "5e6fdd9e66242296b9a1e069a37798a19277adad4a788c08b6b94941973f33be",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 5203,
+        "sha256": "774f2a28ca83b0d6fa41a69733995f5921020e4fa37ac528d85a045a8e701b37"
+      }
     }
   ],
   "paragraphs": {
@@ -276,6 +300,7 @@
       "26522094937dca77309a9ceaaba534ad1756d83309b79447220866806793a147",
       "271a24d10b43d36b0f819cbc87d45797965aa6966a44f1b1cc5d75b358585fb6",
       "275402f7bbee5801fab557a9c422f072bf9406d2eaa09587fb700d86054764dc",
+      "2766f69ab35a91fdc2b6815f67fd87e474553f83dce65643967a48be4975c47e",
       "28005a526962d96d1e5903060b146fd3f061e68d360a8bd9496f3223bfc46f08",
       "2800ed718e182f46600fd2fa81945bc1447711e61bd4631c41bbdaa167b6a514",
       "298331f9213abbb53895eeb6cefad07b728573acd71689bd3ee99a220b40804e",
@@ -667,6 +692,7 @@
       "26e3d3744dfe2fe8006c6ec942e5d7ebe01bd235046b0b4add94e0784c81306c",
       "27012af4464a32fbdd9cb2dab3144bedbc274f31c64661f6211939ea2a8f0019",
       "2712e0f66046a30d80b9127688c67c73e809521dddedef1c10fad373d9a22114",
+      "2766f69ab35a91fdc2b6815f67fd87e474553f83dce65643967a48be4975c47e",
       "278bed8b8219c30412f09523678c050173875c14aa8545062e718669a4e76ee8",
       "27fe72a818b59177a7e692df7b02048eb7b8dd3b34e6e5a7717f2898df66ea00",
       "284c050b55f96ae3c30d7f006aedd815f6b9601ceab010d569bc8622ee389fc3",

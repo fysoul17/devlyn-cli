@@ -592,19 +592,16 @@ assert.deepEqual(fs.readdirSync(path.join(store, 'devlyn-cli')), []);
             self.assertEqual((data['ownership'], data['committed']), (expected, False))
 
     def test_previous_managed_instructions_are_outdated_and_cleanup_preserves_owner_bytes(self):
-        # Prediction: intact 4.2.0-4.3.20 and 4.3.21 blocks are outdated; cleanup removes only their managed bytes.
+        # Prediction: intact blocks from 4.2.0-4.3.20, 4.3.21 and 4.3.36 are outdated. Cleanup removes only their managed bytes.
         for commit, digest in (('c903a9c8', '4823ba898cdf99ce24366a3d1983af63cdb14d2e1b95b5bdafea49097f457ff5'),
-                               ('f8597c46', '7d559f330bb426022b8166e0a0cbb77d25ca8d204d3ca6c1f4fbcb18c3963626')):
+                               ('f8597c46', '7d559f330bb426022b8166e0a0cbb77d25ca8d204d3ca6c1f4fbcb18c3963626'),
+                               ('6d4831fb', '5e6fdd9e66242296b9a1e069a37798a19277adad4a788c08b6b94941973f33be')):
             with self.subTest(commit=commit):
                 self.assert_previous_block_upgrades(self.case / commit, commit, digest)
 
     def assert_previous_block_upgrades(self, case, commit, digest):
         case.mkdir()
         repo = self.init_repo(case / 'repo')
-        home = case / 'home'
-        home.mkdir()
-        env = {**environment(), 'HOME': str(home), 'USERPROFILE': str(home),
-               'CODEX_HOME': str(home / '.codex')}
         prefix = '\ufeff# Owner rules\r\n\r\nKeep 한글 and spacing.  \r\n\r\n'.encode()
         suffix = b'\n# Local footer\nKeep this exact tail.  '
         for name in ('AGENTS.md', 'CLAUDE.md'):
@@ -616,20 +613,41 @@ assert.deepEqual(fs.readdirSync(path.join(store, 'devlyn-cli')), []);
             block = (b'<!-- devlyn:instructions:begin sha256=' + hashlib.sha256(body).hexdigest().encode()
                      + b' -->\n' + body + b'<!-- devlyn:instructions:end -->\n')
             (repo / name).write_bytes(prefix + block.replace(b'\n', b'\r\n') + suffix)
+        self.assertEqual(self.cleanup_outdated_instructions(repo), ['unowned', 'unowned'])
+        for name in ('AGENTS.md', 'CLAUDE.md'):
+            self.assertEqual((repo / name).read_bytes(), prefix + suffix)
+
+    def test_bare_4_3_36_instructions_are_outdated_and_removed(self):
+        repo = self.init_repo(self.case / 'repo')
+        manifest = json.loads((self.package / 'bin/instruction-templates.json').read_bytes())
+        for name in ('AGENTS.md', 'CLAUDE.md'):
+            template = run(['git', 'show', f'v4.3.36:{name}'], cwd=ROOT, env=os.environ).stdout
+            (repo / name).write_bytes(template)
+            record, = (entry for entry in manifest[name] if '4.3.36' in entry['versions'])
+            # Cleanup stops at EOF even for an oversized length. Check the stored UTF-16 length too.
+            self.assertEqual(record['length'], len(template.decode('utf-8').encode('utf-16-le')) // 2, name)
+            self.assertEqual(record['sha256'], hashlib.sha256(template).hexdigest(), name)
+        self.assertEqual(self.cleanup_outdated_instructions(repo), [])
+        for name in ('AGENTS.md', 'CLAUDE.md'):
+            self.assertFalse((repo / name).exists(), name)
+
+    def cleanup_outdated_instructions(self, repo):
+        home = repo.parent / 'home'
+        home.mkdir()
+        env = {**environment(), 'HOME': str(home), 'USERPROFILE': str(home),
+               'CODEX_HOME': str(home / '.codex')}
         before = self.cli('status', '--project', repo, env=env)['instructions']
         self.assertEqual([item['ownership'] for item in before], ['outdated', 'outdated'])
         plan = self.cli('cleanup', '--plan', '--project', repo, env=env)
         items = plan['scopes'][0]['items']
         self.assertEqual(sorted((item['relative'], item['action']) for item in items),
                          [('AGENTS.md', 'remove'), ('CLAUDE.md', 'remove')])
-        plan_file = case / 'plan.json'
+        plan_file = repo.parent / 'plan.json'
         plan_file.write_text(json.dumps(plan), encoding='utf-8')
         result = self.cli('cleanup', '--apply', '--plan-file', plan_file, '--digest', plan['digest'], env=env)
         self.assertEqual(result['state'], 'succeeded')
-        for name in ('AGENTS.md', 'CLAUDE.md'):
-            self.assertEqual((repo / name).read_bytes(), prefix + suffix)
         after = self.cli('status', '--project', repo, env=env)['instructions']
-        self.assertEqual([item['ownership'] for item in after], ['unowned', 'unowned'])
+        return [item['ownership'] for item in after]
 
     def test_committed_compares_raw_instruction_bytes(self):
         repo = self.init_repo(self.case / 'repo')
