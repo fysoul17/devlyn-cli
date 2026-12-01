@@ -359,8 +359,9 @@ class Driver:
         """Amendment 5: the operator's request file ends the lane with one event and no latch. run() alone polls it,
         between cells only: after a slot's persisted state is handled (so a terminal STOP or an orphan attempt latches
         first), after ready() returns, and after the last slot; never after an archive, recovery, regrade, first-SMOKE
-        bookkeeping or cell run has begun the slot's next action."""
+        bookkeeping or cell run has begun the slot's next action. A latch or the seven-day deadline takes precedence."""
         if os.path.lexists(self.stop_request):
+            self.assert_active()
             self.event('stop_requested', request=str(self.stop_request))
             raise StopRequested(str(self.stop_request))
 

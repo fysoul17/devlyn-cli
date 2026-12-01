@@ -2118,6 +2118,85 @@ class StopRequest(unittest.TestCase):
             d.lock.close()
             peer.lock.close()
 
+    def assert_precedence(self, root, d, raised, latch, stop_event, peer=None):
+        """The latch or the deadline arose while the request was present: Stopped, its record kept, no stop_requested."""
+        with self.assertRaisesRegex(driver.Stopped, raised):
+            d.run()
+        d.lock.close()
+        if peer:
+            peer.lock.close()
+        log = events(root, 'claude')
+        self.assertFalse([e for e in log if e['event'] == 'stop_requested'])
+        self.assertEqual([e['reason'] for e in log if e['event'] == 'stop'], [stop_event] if stop_event else [])
+        self.assertEqual(latched(root, latch)['reason'], stop_event or 'codex ended')
+        for name in ('claude', 'codex'):
+            with self.assertRaisesRegex(driver.Stopped, f'harm latch in lane {latch}'):
+                lane(root, name).assert_active()
+
+    def test_the_deadline_expiring_during_readiness_takes_precedence_over_a_request(self):
+        """Repair 2: the seven-day deadline passes while ready() runs and the request appears; the lane records the
+        deadline's stop and latch, passing or holding."""
+        for passed in (True, False):
+            with self.subTest(readiness='PASS' if passed else 'HOLD'), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                d, request = self.start(root, ['c001-'])
+                d.state['first_smoke_dispatch'] = (datetime.datetime.now(datetime.timezone.utc)
+                                                   - datetime.timedelta(days=7) + datetime.timedelta(hours=1)).isoformat()
+
+                def ready(*_args):
+                    d.state['first_smoke_dispatch'] = (datetime.datetime.now(datetime.timezone.utc)
+                                                       - datetime.timedelta(days=7, seconds=1)).isoformat()
+                    request.touch()
+                    return passed
+                with mock.patch.object(d, 'ready', side_effect=ready), \
+                        mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')), \
+                        mock.patch.object(driver.time, 'sleep', side_effect=AssertionError('hold sleep')):
+                    self.assert_precedence(root, d, '7-day deadline reached', 'claude', '7-day deadline reached')
+
+    def test_a_peer_latch_published_during_readiness_takes_precedence_over_a_request(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            d, request = self.start(root, ['c001-'])
+            peer = lane(root, 'codex')
+
+            def ready(*_args):
+                peer.latch(None, 'codex ended')
+                request.touch()
+                return True
+            with mock.patch.object(d, 'ready', side_effect=ready), \
+                    mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')):
+                self.assert_precedence(root, d, 'harm latch in lane codex', 'codex', None, peer)
+
+    def test_a_latch_arising_at_the_slot_and_final_polls_takes_precedence_over_a_request(self):
+        """Repair 2: a peer latch published while a redispatchable STOP is checked (the poll after a slot's persisted
+        state) or while the last slot's skip_finished is written (the poll after the last slot)."""
+        for case in ('redispatchable STOP check', 'final skip_finished'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                name = row('c001-')[0]
+                d, request = self.start(root, ['c001-'], ((name, LAUNCH if case.startswith('redispatch') else COMPLETE),))
+                peer = lane(root, 'codex')
+
+                def arise():
+                    peer.latch(None, 'codex ended')
+                    request.touch()
+                redispatch, event = d.redispatch, d.event
+
+                def checked(*args):
+                    result = redispatch(*args)
+                    arise()
+                    return result
+
+                def written(kind, **fields):
+                    event(kind, **fields)
+                    if kind == 'skip_finished':
+                        arise()
+                with mock.patch.object(d, 'redispatch', side_effect=checked), \
+                        mock.patch.object(d, 'event', side_effect=written), \
+                        mock.patch.object(d, 'ready', side_effect=AssertionError('readiness read')), \
+                        mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')):
+                    self.assert_precedence(root, d, 'harm latch in lane codex', 'codex', None, peer)
+
     def test_the_lane_process_exits_0(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
