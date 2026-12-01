@@ -1925,15 +1925,18 @@ class OneProcessPerLane(unittest.TestCase):
 
 
 class StopRequest(unittest.TestCase):
-    """Amendment 5 (D2): <runtime root>/stop-<lane>, met at every slot iteration and just before a cell or a regrade
-    starts, ends the lane with one stop_requested event and no latch; no verdict or attempt is touched."""
+    """Amendment 5 (D2, repair 1): <runtime root>/stop-<lane> ends the lane with one stop_requested event and no
+    latch. run() polls it only between cells: after a slot's persisted state is handled, after ready() returns and
+    after the last slot. No verdict or attempt is touched."""
 
     def start(self, root, slots, verdicts=()):
+        """verdicts: (slot name, verdict) pairs; a None verdict leaves only the attempt folder."""
         seal(root)
         d = lane(root, 'claude', [row(s) for s in slots])
         for name, verdict in verdicts:
             (root / 'output' / name).mkdir()
-            (root / 'output' / f'verdict-{name}.json').write_text(json.dumps(dict(verdict, cell=name)))
+            if verdict is not None:
+                (root / 'output' / f'verdict-{name}.json').write_text(json.dumps(dict(verdict, cell=name)))
         return d, root / 'stop-claude'
 
     def files(self, root):
@@ -1990,30 +1993,117 @@ class StopRequest(unittest.TestCase):
                     d.run()
                 self.assert_stopped(root, d, before)
 
-    def test_a_request_after_an_archive_keeps_the_archive_and_the_restart_runs_the_slot(self):
-        """A redispatched STOP is archived before the request is met; the restart dispatches the slot as usual."""
+    def test_a_request_at_a_restart_lets_the_slot_state_latch_first(self):
+        """Repair 1, case (a): with the request present at a restart, the lane skips a finished slot and then meets a
+        terminal STOP, an identity or scope failure, a repeated once-per-kind STOP or an orphan attempt whose latch
+        was never written. That latch is set first and the lane ends Stopped, so the peer lane is blocked; the
+        request is not acknowledged and readiness is never read."""
+        name = row('c002-')[0]
+        unproved = dict(status='STOP', reason='assessor teardown unproved: cannot prove container x is gone',
+                        teardown='CLEAN', identity={'status': 'MATCH'}, owner_status='EXITED_0', owner_ran=True)
+        cases = (
+            ('terminal STOP', unproved, (), f'{name}: STOP assessor teardown unproved', 'STOP ' + unproved['reason']),
+            ('identity', dict(MEMORY, identity={'status': 'MISMATCH'}), (), 'harm latch in lane claude',
+             'identity MISMATCH'),
+            ('scope', dict(COMPLETE, scope_violations=['../outside']), (), 'harm latch in lane claude',
+             'scope_violations missing or non-empty'),
+            ('repeated launch fault', LAUNCH, (LAUNCH,), f'{name}: STOP B launch fault',
+             'STOP ' + LAUNCH['reason']),
+            ('orphan attempt', None, (), f'{name}: an attempt without a verdict',
+             'an attempt without a verdict (the lane was interrupted in it)'))
+        for case, verdict, archived, raised, latch in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                d, request = self.start(root, ['c001-', 'c002-'], ((row('c001-')[0], COMPLETE), (name, verdict)))
+                for number, old in enumerate(archived, 1):
+                    (root / 'output' / f'verdict-{name}.stop-{number}.json').write_text(json.dumps(old))
+                request.touch()
+                self.assertIsNone(latched(root, 'claude'))  # the process died before it wrote the latch
+                with mock.patch.object(d, 'ready', side_effect=AssertionError('readiness read')), \
+                        mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')), \
+                        mock.patch.object(driver.cell, 'regrade', side_effect=AssertionError('regrade')):
+                    with self.assertRaisesRegex(driver.Stopped, raised):
+                        d.run()
+                d.lock.close()
+                self.assertEqual(latched(root, 'claude')['reason'], latch)
+                self.assertFalse([e for e in events(root, 'claude') if e['event'] == 'stop_requested'])
+                with self.assertRaisesRegex(driver.Stopped, 'harm latch in lane claude'):
+                    lane(root, 'codex').assert_active()
+
+    def test_a_request_when_readiness_returns_leaves_a_redispatchable_stop_in_place(self):
+        """Repair 1, case (b): a request present when ready() returns ends the lane before dispatch(): a redispatchable
+        STOP is neither recovered nor archived, so the slot keeps its verdict, and the process exits 0. The restart
+        without the request archives and runs the slot as usual."""
+        docker = dict(status='STOP', reason='teardown failed: Cannot connect to the Docker daemon',
+                      identity={'status': 'MATCH'}, owner_status='EXITED_0', owner_ran=True, teardown='FAILED',
+                      scope_violations=None)
+        for case, verdict in (('launch fault', LAUNCH), ('Docker loss', docker)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                name = row('c002-')[0]
+                d, request = self.start(root, ['c002-'], ((name, verdict),))
+                before = self.files(root)
+
+                def ready(*_args):
+                    request.touch()
+                    return True
+                with mock.patch.object(d, 'ready', side_effect=ready), \
+                        mock.patch.object(d, 'recover', side_effect=AssertionError('recovery')), \
+                        mock.patch.object(driver, 'archive', side_effect=AssertionError('archive')), \
+                        mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')):
+                    self.assertIsNone(d.run())
+                self.assert_stopped(root, d, before)
+                self.assertEqual(sorted(p.name for p in (root / 'output').glob(f'*{name}*')),
+                                 [name, f'verdict-{name}.json'])
+                if verdict is LAUNCH:
+                    request.unlink()
+                    fake, called = cells(root / 'output', {name: [COMPLETE]})
+                    d = lane(root, 'claude', [row('c002-')])
+                    with mock.patch.object(d, 'ready', return_value=True), \
+                            mock.patch.object(driver.cell, 'run', side_effect=fake):
+                        d.run()
+                    self.assertEqual(called, [name])
+                    self.assertEqual(sorted(p.name for p in (root / 'output').glob(f'*{name}*')),
+                                     [name, f'{name}.stop-1', f'verdict-{name}.json', f'verdict-{name}.stop-1.json'])
+                    d.lock.close()
+
+    def test_a_request_during_the_last_cell_is_acknowledged_and_never_reaches_first_smoke_bookkeeping(self):
+        """Repair 1, case (c): a request made during the last cell is met after it, so stop_requested is the last
+        event and no complete event is written. A request met when readiness returns for the first SMOKE slot ends the
+        lane before the first-SMOKE bookkeeping and before cell.run."""
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            name = row('c002-')[0]
-            d, request = self.start(root, ['c002-'], ((name, LAUNCH),))
+            name = row('c001-')[0]
+            d, request = self.start(root, ['c001-'])
+            fake, called = cells(root / 'output', {name: [COMPLETE]})
+
+            def run(*args, **kwargs):
+                request.touch()
+                return fake(*args, **kwargs)
+            with mock.patch.object(d, 'ready', return_value=True), mock.patch.object(driver.cell, 'run', side_effect=run):
+                self.assertIsNone(d.run())
+            d.lock.close()
+            self.assertEqual(called, [name])
+            self.assertEqual([e['event'] for e in events(root, 'claude')][-2:], ['run', 'stop_requested'])
+            self.assertFalse([e for e in events(root, 'claude') if e['event'] == 'complete'])
+            self.assertIsNone(latched(root, 'claude'))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            d = lane(root, None, [['smoke-claude-A', 'SMOKE', 'A', 'claude', '1']])
+            request = root / 'stop-smoke'
 
             def ready(*_args):
                 request.touch()
                 return True
             with mock.patch.object(d, 'ready', side_effect=ready), \
                     mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')):
-                d.run()
-            self.assertEqual(sorted(p.name for p in (root / 'output').glob(f'*{name}*')),
-                             [f'{name}.stop-1', f'verdict-{name}.stop-1.json'])
-            self.assertIsNone(latched(root, 'claude'))
+                self.assertIsNone(d.run())
             d.lock.close()
-            request.unlink()
-            fake, called = cells(root / 'output', {name: [COMPLETE]})
-            d = lane(root, 'claude', [row('c002-')])
-            with mock.patch.object(d, 'ready', return_value=True), mock.patch.object(driver.cell, 'run', side_effect=fake):
-                d.run()
-            self.assertEqual(called, [name])
-            d.lock.close()
+            self.assertEqual([e['event'] for e in events(root, 'smoke')], ['stop_requested'])
+            self.assertNotIn('first_smoke_dispatch', d.state)
+            status = root / 'output/driver-status-smoke.json'
+            self.assertFalse(status.exists() and 'first_smoke_dispatch' in json.loads(status.read_text()))
+            self.assertEqual(list((root / 'output').glob('smoke-*')), [])
 
     def test_a_latch_still_ends_the_lane_as_before(self):
         with tempfile.TemporaryDirectory() as temp:

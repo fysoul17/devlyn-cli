@@ -356,8 +356,10 @@ class Driver:
         replace(self.status_path, json.dumps(self.state, indent=2) + '\n')
 
     def stop_requested(self):
-        """Amendment 5: met between cells only (each slot iteration, and just before a cell or a regrade starts), the
-        operator's request file ends the lane with one event and no latch; no verdict or attempt is touched."""
+        """Amendment 5: the operator's request file ends the lane with one event and no latch. run() alone polls it,
+        between cells only: after a slot's persisted state is handled (so a terminal STOP or an orphan attempt latches
+        first), after ready() returns, and after the last slot; never after an archive, recovery, regrade, first-SMOKE
+        bookkeeping or cell run has begun the slot's next action."""
         if os.path.lexists(self.stop_request):
             self.event('stop_requested', request=str(self.stop_request))
             raise StopRequested(str(self.stop_request))
@@ -806,7 +808,6 @@ class Driver:
             reason = verdict.get('reason', '')
             amendment = self.identity_amendment(name, verdict)
             if reason.startswith(REGRADE) or amendment:
-                self.stop_requested()
                 rc = cell.regrade(self.runtime_path, name, expected_account=self.approved_account,
                                   codex_auth_bytes=self.approved_codex,
                                   **({'amendment': amendment} if amendment else {}))
@@ -825,7 +826,6 @@ class Driver:
             else:
                 self.latch(name, f'STOP {reason}')  # any other STOP stops both lanes, as it stopped the one driver
                 raise Stopped(f'{name}: STOP {reason}')
-        self.stop_requested()
         if task == 'SMOKE' and not self.state.get('first_smoke_dispatch'):
             first = datetime.datetime.now(datetime.timezone.utc).isoformat()
             self.state['first_smoke_dispatch'] = first
@@ -864,7 +864,6 @@ class Driver:
         try:
             while i < len(self.slots):
                 self.assert_active()
-                self.stop_requested()
                 row = self.slots[i]
                 name, task, arm, config = row[:4]
                 verdict = self.verdict(name)
@@ -882,17 +881,21 @@ class Driver:
                     reason = 'an attempt without a verdict (the lane was interrupted in it)'  # run, and prepare would
                     self.latch(name, reason)  # refuse its folder only after a readiness wait
                     raise Stopped(f'{name}: {reason}')
+                self.stop_requested()
                 second = (i > 0 and self.slots[i - 1][1] == task and self.slots[i - 1][3] == config
                           and self.slots[i - 1][-1] == row[-1])
                 assessment = amendment or (verdict and str(verdict.get('reason', '')).startswith(REGRADE))
-                if not self.ready(1500 if assessment else cell.MIN_TOKEN_SECONDS,
-                                  name if second else None, self.slots[i - 1][0] if second else None):
+                ready = self.ready(1500 if assessment else cell.MIN_TOKEN_SECONDS,
+                                   name if second else None, self.slots[i - 1][0] if second else None)
+                self.stop_requested()
+                if not ready:
                     time.sleep(60)
                     continue
                 if self.dispatch(row):
                     i += 1
                 else:
                     time.sleep(60)
+            self.stop_requested()
         except StopRequested:
             return
         except Stopped:
