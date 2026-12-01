@@ -3,7 +3,8 @@ driver.py <runtime.json> <cells.tsv>[:prefix] ...  The runtime's lane (null, cla
 A lane's process holds an exclusive lock on <output>/driver-<lane>.lock for its whole life (--clear-latch too), so a
 lane never runs twice. A STOP that is not redispatched sets the harm latch, which stops both lanes; a lane with a cell
 running lets it finish. So does stop(), and any other exception that ends a lane (an operator's interrupt aside): the
-latch carries its text, so the other lane stops dispatching too."""
+latch carries its text, so the other lane stops dispatching too. An operator stops a lane between cells with the file
+<runtime root>/stop-<lane> (Amendment 5): the lane writes a stop_requested event and exits 0 with no latch."""
 from contextlib import ExitStack
 import datetime
 from email.utils import parsedate_to_datetime
@@ -59,6 +60,10 @@ DISK_PROBE = "import json, shutil; print(json.dumps({p: shutil.disk_usage(p)._as
 class Stopped(RuntimeError):
     """A lane ends on a harm latch already set (its own or another lane's), or on a STOP whose latch an amendment
     cleared: run() sets no further latch for it."""
+
+
+class StopRequested(Exception):
+    """The operator's stop request (Amendment 5), met between cells: run() returns, with no latch."""
 
 
 def digest(path):
@@ -262,6 +267,17 @@ def docker_fault(verdict):
     return any(lost in text for lost in ('cannot connect to the docker daemon', 'failed to connect to the docker api'))
 
 
+def archive(output, name):
+    """Move a slot's STOP verdict and its attempt folder to the slot's next free number N (verdict-<name>.stop-N.json,
+    <name>.stop-N): the archive of a redispatched attempt, and of Amendment 5's c100. Returns N."""
+    number = 1
+    while (output / f'verdict-{name}.stop-{number}.json').exists():
+        number += 1
+    (output / f'verdict-{name}.json').rename(output / f'verdict-{name}.stop-{number}.json')
+    (output / name).rename(output / f'{name}.stop-{number}')
+    return number
+
+
 def credential(runtime):
     raw = subprocess.run(['security', 'find-generic-password', '-s', 'Claude Code-credentials', '-w'],
                          check=True, capture_output=True, text=True).stdout
@@ -309,6 +325,7 @@ class Driver:
             self.lock.close()
             raise RuntimeError(f'lane {label} already has a driver process: driver-{label}.lock is held') from None
         self.status_path = self.output / f'driver-status-{label}.json'
+        self.stop_request = self.output.parent / f'stop-{label}'
         self.log_path = self.output / f'driver-{label}.log'
         # A status file that cannot be read ends this lane here and the other at its next check, which reads it too.
         self.state = json.loads(self.status_path.read_text()) if self.status_path.exists() else {
@@ -337,6 +354,13 @@ class Driver:
         replace(self.log_path, log + json.dumps(record, sort_keys=True) + '\n')
         self.state.update(current=record)
         replace(self.status_path, json.dumps(self.state, indent=2) + '\n')
+
+    def stop_requested(self):
+        """Amendment 5: met between cells only (each slot iteration, and just before a cell or a regrade starts), the
+        operator's request file ends the lane with one event and no latch; no verdict or attempt is touched."""
+        if os.path.lexists(self.stop_request):
+            self.event('stop_requested', request=str(self.stop_request))
+            raise StopRequested(str(self.stop_request))
 
     def stop(self, reason):
         """End this lane and, through the harm latch, the other one."""
@@ -782,6 +806,7 @@ class Driver:
             reason = verdict.get('reason', '')
             amendment = self.identity_amendment(name, verdict)
             if reason.startswith(REGRADE) or amendment:
+                self.stop_requested()
                 rc = cell.regrade(self.runtime_path, name, expected_account=self.approved_account,
                                   codex_auth_bytes=self.approved_codex,
                                   **({'amendment': amendment} if amendment else {}))
@@ -796,14 +821,11 @@ class Driver:
             if self.redispatch(name, verdict):
                 if infrastructure_fault:
                     self.recover(name, verdict)
-                number = 1
-                while (self.output / f'verdict-{name}.stop-{number}.json').exists():
-                    number += 1
-                (self.output / f'verdict-{name}.json').rename(self.output / f'verdict-{name}.stop-{number}.json')
-                (self.output / name).rename(self.output / f'{name}.stop-{number}')
+                archive(self.output, name)
             else:
                 self.latch(name, f'STOP {reason}')  # any other STOP stops both lanes, as it stopped the one driver
                 raise Stopped(f'{name}: STOP {reason}')
+        self.stop_requested()
         if task == 'SMOKE' and not self.state.get('first_smoke_dispatch'):
             first = datetime.datetime.now(datetime.timezone.utc).isoformat()
             self.state['first_smoke_dispatch'] = first
@@ -836,11 +858,13 @@ class Driver:
 
     def run(self):
         """The lane's slots in order. Any exception but Stopped and an operator's interrupt sets the harm latch with
-        its text before it ends the process, so the other lane stops dispatching too."""
+        its text before it ends the process, so the other lane stops dispatching too. An operator's stop request ends
+        it with no latch (stop_requested)."""
         i, name = 0, None
         try:
             while i < len(self.slots):
                 self.assert_active()
+                self.stop_requested()
                 row = self.slots[i]
                 name, task, arm, config = row[:4]
                 verdict = self.verdict(name)
@@ -869,6 +893,8 @@ class Driver:
                     i += 1
                 else:
                     time.sleep(60)
+        except StopRequested:
+            return
         except Stopped:
             raise
         except Exception as exc:

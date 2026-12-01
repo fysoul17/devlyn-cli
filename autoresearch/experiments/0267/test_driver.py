@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1921,6 +1922,132 @@ class OneProcessPerLane(unittest.TestCase):
                 holder.stdin.close()
                 holder.wait(10)
             lane(root, 'codex').event('started')
+
+
+class StopRequest(unittest.TestCase):
+    """Amendment 5 (D2): <runtime root>/stop-<lane>, met at every slot iteration and just before a cell or a regrade
+    starts, ends the lane with one stop_requested event and no latch; no verdict or attempt is touched."""
+
+    def start(self, root, slots, verdicts=()):
+        seal(root)
+        d = lane(root, 'claude', [row(s) for s in slots])
+        for name, verdict in verdicts:
+            (root / 'output' / name).mkdir()
+            (root / 'output' / f'verdict-{name}.json').write_text(json.dumps(dict(verdict, cell=name)))
+        return d, root / 'stop-claude'
+
+    def files(self, root):
+        return {str(p.relative_to(root)): p.read_bytes() if p.is_file() else None
+                for p in sorted((root / 'output').rglob('*')) if not p.name.startswith('driver-')}
+
+    def assert_stopped(self, root, d, before):
+        requested = [e for e in events(root, 'claude') if e['event'] == 'stop_requested']
+        self.assertEqual([e['request'] for e in requested], [str(root / 'stop-claude')])
+        self.assertFalse([e for e in events(root, 'claude') if e['event'] in ('harm_latch', 'complete', 'run')])
+        self.assertIsNone(latched(root, 'claude'))
+        self.assertEqual(self.files(root), before)
+        d.lock.close()
+        lane(root, 'codex').assert_active()  # the other lane sees no latch
+
+    def test_a_request_at_start_ends_the_lane_before_any_readiness(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            d, request = self.start(root, ['c001-'])
+            request.touch()
+            before = self.files(root)
+            with mock.patch.object(d, 'ready', side_effect=AssertionError('readiness read')), \
+                    mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')):
+                self.assertIsNone(d.run())
+            self.assert_stopped(root, d, before)
+
+    def test_a_request_during_a_hold_ends_the_lane_at_the_next_poll(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            d, request = self.start(root, ['c001-'])
+            before = self.files(root)
+            with mock.patch.object(d, 'ready', return_value=False) as ready, \
+                    mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')), \
+                    mock.patch.object(driver.time, 'sleep', side_effect=lambda _: request.touch()):
+                d.run()
+            ready.assert_called_once()
+            self.assert_stopped(root, d, before)
+
+    def test_a_request_after_readiness_ends_the_lane_before_the_cell_or_the_regrade(self):
+        regrade = dict(status='STOP', reason='assessment held: token expires in 10s', teardown='CLEAN',
+                       identity={'status': 'MATCH'}, owner_status='EXITED_0', owner_ran=True)
+        for case, verdicts in (('cell', ()), ('regrade', ((row('c001-')[0], regrade),))):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                d, request = self.start(root, ['c001-'], verdicts)
+                before = self.files(root)
+
+                def ready(*_args):
+                    request.touch()
+                    return True
+                with mock.patch.object(d, 'ready', side_effect=ready), \
+                        mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')), \
+                        mock.patch.object(driver.cell, 'regrade', side_effect=AssertionError('regrade')):
+                    d.run()
+                self.assert_stopped(root, d, before)
+
+    def test_a_request_after_an_archive_keeps_the_archive_and_the_restart_runs_the_slot(self):
+        """A redispatched STOP is archived before the request is met; the restart dispatches the slot as usual."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            name = row('c002-')[0]
+            d, request = self.start(root, ['c002-'], ((name, LAUNCH),))
+
+            def ready(*_args):
+                request.touch()
+                return True
+            with mock.patch.object(d, 'ready', side_effect=ready), \
+                    mock.patch.object(driver.cell, 'run', side_effect=AssertionError('cell run')):
+                d.run()
+            self.assertEqual(sorted(p.name for p in (root / 'output').glob(f'*{name}*')),
+                             [f'{name}.stop-1', f'verdict-{name}.stop-1.json'])
+            self.assertIsNone(latched(root, 'claude'))
+            d.lock.close()
+            request.unlink()
+            fake, called = cells(root / 'output', {name: [COMPLETE]})
+            d = lane(root, 'claude', [row('c002-')])
+            with mock.patch.object(d, 'ready', return_value=True), mock.patch.object(driver.cell, 'run', side_effect=fake):
+                d.run()
+            self.assertEqual(called, [name])
+            d.lock.close()
+
+    def test_a_latch_still_ends_the_lane_as_before(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            d, request = self.start(root, ['c001-'])
+            request.touch()
+            peer = lane(root, 'codex')
+            peer.latch(None, 'codex ended')
+            with self.assertRaisesRegex(driver.Stopped, 'harm latch in lane codex'):
+                d.run()
+            self.assertFalse([e for e in events(root, 'claude') if e['event'] == 'stop_requested'])
+            d.lock.close()
+            peer.lock.close()
+
+    def test_the_lane_process_exits_0(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seal(root)
+            (root / 'stop-claude').touch()
+            done = subprocess.run([sys.executable, str(Path(_COPY.name) / 'driver.py'), str(runtime(root, 'claude')),
+                                   str(HERE / 'cells.tsv')], capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.returncode, done.stderr), (0, ''))
+            self.assertEqual([e['event'] for e in events(root, 'claude')], ['stop_requested'])
+            self.assertIsNone(latched(root, 'claude'))
+
+
+def test_archive_takes_the_next_free_number(tmp_path):
+    for number in (1, 2):
+        (tmp_path / f'verdict-slot.stop-{number}.json').write_text('{}')
+    (tmp_path / 'verdict-slot.json').write_text('{"status": "STOP"}')
+    (tmp_path / 'slot').mkdir()
+    assert driver.archive(tmp_path, 'slot') == 3
+    assert (tmp_path / 'verdict-slot.stop-3.json').read_text() == '{"status": "STOP"}'
+    assert (tmp_path / 'slot.stop-3').is_dir() and not (tmp_path / 'slot').exists()
 
 
 class RunCellContract(unittest.TestCase):
