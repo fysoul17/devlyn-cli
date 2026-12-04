@@ -414,6 +414,120 @@ def test_c095_assessor_stop_regrades_after_amended_dispatch(tmp_path, pinned_c09
     d.lock.close()
 
 
+LOCATOR = dict(COMPLETE, status='STOP', scope_violations=None, scope_error='more than one accepted receipt: a, b',
+               reason='locator: more than one accepted receipt: a, b')
+
+
+@pytest.fixture
+def pinned_c072(tmp_path, monkeypatch):
+    slot = row('c072-')
+    name = slot[0]
+    assert name == driver.AMENDED_LOCATOR_SLOT
+    seal(tmp_path)
+    d = lane(tmp_path, 'claude', [slot])
+    (d.output / name).mkdir()
+    (d.output / name / 'evidence').write_text('first attempt')
+    path = d.output / f'verdict-{name}.json'  # a reduced verdict stands in for the measured bytes
+    path.write_text(json.dumps(dict(LOCATOR, cell=name)))
+    monkeypatch.setattr(driver, 'AMENDED_LOCATOR_STOP', driver.digest(path))
+    d.latch(name, 'STOP ' + LOCATOR['reason'])
+    yield d
+    d.lock.close()
+
+
+@pytest.mark.parametrize('second', [COMPLETE, LOCATOR, LAUNCH, MEMORY, ACCOUNT, dict(IDENTITY_STOP, config='claude')])
+def test_exact_c072_clearance_spent_on_one_dispatch(tmp_path, pinned_c072, second):
+    """Amendment 6: the pinned locator STOP is cleared with amendment-6.md only, archived and dispatched once. Whatever
+    the second attempt ends in (the first one's very bytes too), no STOP of the slot is archived or cleared again."""
+    d = pinned_c072
+    slot, = d.slots
+    name = slot[0]
+    path = d.output / f'verdict-{name}.json'
+    sha = driver.digest(path)
+    with pytest.raises(driver.Stopped, match='harm latch'):
+        d.run()
+    elsewhere = tmp_path / 'amendment-6.md'
+    elsewhere.write_bytes((HERE / 'amendment-6.md').read_bytes())
+    for wrong_file in (HERE / 'amendment-1.md', HERE / 'amendment-2.md', HERE / 'amendment-5.md', elsewhere):
+        with pytest.raises(ValueError, match='c072 locator STOP requires the 0267 amendment-6.md'):
+            d.clear_latch(wrong_file)
+        assert d.state['harm_latch']['verdict_sha256'] == sha and not d.redispatch(name, LOCATOR)
+    d.clear_latch(HERE / 'amendment-6.md')
+    entry, = d.state['cleared_latches']
+    assert entry == dict(cell=name, amendment=str(HERE / 'amendment-6.md'), verdict_sha256=sha)
+    for wrong in (dict(entry, cell='other'), dict(entry, verdict_sha256='old'),
+                  dict(entry, amendment=str(HERE / 'amendment-2.md')), dict(entry, amendment=str(elsewhere))):
+        d.state['cleared_latches'] = [wrong]
+        assert not d.redispatch(name, LOCATOR)
+    d.state['cleared_latches'] = [entry]
+    path.write_text(json.dumps(dict(LOCATOR, cell=name, changed=True)))
+    assert not d.redispatch(name, LOCATOR)  # the clearance covers the pinned bytes only
+    path.write_text(json.dumps(dict(LOCATOR, cell=name)))
+    assert d.redispatch(name, LOCATOR)
+    d.lock.close()
+    d = lane(tmp_path, 'claude', [slot])  # reload the persisted clearance
+    run, called = cells(d.output, {name: [second]})
+    with mock.patch.object(d, 'ready', return_value=True) as ready, mock.patch.object(driver.cell, 'run', side_effect=run), \
+            mock.patch.object(driver.time, 'sleep', side_effect=AssertionError('STOP must latch before waiting')):
+        if second is COMPLETE:
+            d.run()
+        else:
+            with pytest.raises(driver.Stopped):
+                d.run()
+    ready.assert_called_once_with(driver.cell.MIN_TOKEN_SECONDS, None, None)  # an owner's readiness, not an assessment's
+    assert called == [name]
+    assert [p.name for p in d.output.glob('verdict-*.stop-*.json')] == [f'verdict-{name}.stop-1.json']
+    assert driver.digest(d.output / f'verdict-{name}.stop-1.json') == sha  # the first attempt, as it stopped
+    assert (d.output / f'{name}.stop-1/evidence').read_text() == 'first attempt'
+    assert d.amended_retry_archived(name) and d.verdict(name) == dict(second, cell=name)
+    assert (second is LOCATOR) == (driver.digest(path) == sha)
+    for fault in (LOCATOR, LAUNCH, MEMORY, ACCOUNT):
+        assert not d.redispatch(name, fault)
+    latch = latched(tmp_path, 'claude')
+    if second is COMPLETE:
+        assert latch is None
+        return
+    assert (latch['cell'], latch['verdict_sha256']) == (name, driver.digest(path))
+    d.lock.close()
+    d = driver.Driver(d.runtime_path, [])  # --clear-latch starts with no slot rows
+    for amendment in ('amendment-1.md', 'amendment-6.md'):
+        with pytest.raises(ValueError, match='c072 Amendment 6 retry already archived; its latch cannot be cleared'):
+            d.clear_latch(HERE / amendment)
+        assert d.state['harm_latch'] == latched(tmp_path, 'claude') == latch
+    with pytest.raises(driver.Stopped, match='harm latch in lane claude'):
+        lane(tmp_path, 'codex').assert_active()
+    d.lock.close()
+
+
+@pytest.mark.parametrize('prefix, other, amendment', [
+    ('c072-', dict(changed=True), 'amendment-6.md'), ('c072-', dict(changed=True), 'amendment-5.md'),
+    ('c071-', {}, 'amendment-6.md'), ('c095-', {}, 'amendment-6.md')])
+def test_the_c072_clearance_covers_no_other_verdict_or_slot(tmp_path, pinned_c072, prefix, other, amendment):
+    """A locator STOP of other bytes on c072, and one of the pinned bytes on another slot: any amendment clears it, and
+    it stays in place and ends the lane, as any cleared STOP does."""
+    pinned_c072.lock.close()
+    root = tmp_path / 'other'
+    root.mkdir()
+    seal(root)
+    slot = row(prefix)
+    name = slot[0]
+    d = lane(root, slot[3], [slot])
+    changed = dict(LOCATOR, cell=driver.AMENDED_LOCATOR_SLOT, **other)
+    path = d.output / f'verdict-{name}.json'
+    path.write_text(json.dumps(changed))
+    assert (driver.digest(path) == driver.AMENDED_LOCATOR_STOP) == (not other)
+    (d.output / name).mkdir()
+    d.latch(name, 'STOP ' + changed['reason'])
+    d.clear_latch(HERE / amendment)
+    assert not d.redispatch(name, changed) and not d.amended_retry_archived(name)
+    with mock.patch.object(driver.cell, 'run', side_effect=AssertionError('owner redispatched')), \
+            mock.patch.object(d, 'ready', side_effect=AssertionError('the STOP ends the lane before any wait')), \
+            pytest.raises(driver.Stopped, match='STOP locator'):
+        d.run()
+    assert d.verdict(name) == changed and (d.output / name).is_dir() and not list(d.output.glob('*.stop-*'))
+    d.lock.close()
+
+
 def test_codex_identity_stop_refuses_amendment_one(tmp_path):
     slot = row('c081-')
     name = slot[0]

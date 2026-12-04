@@ -359,12 +359,11 @@ def run(runtime_path, name, task, arm, config, *, expected_account=None, codex_a
                           codex_auth_bytes=codex_auth_bytes)
 
 
-def owner_returned(out, runtime, verdict_path, record, owner, seal, *, expected_account=None, codex_auth_bytes=None):
+def owner_returned(out, runtime, verdict_path, record, owner, seal, *, codex_auth_bytes=None):
     """Everything run() does once cell.run has returned the owner's record (owner): seal the raw evidence (seal(out),
     which returns the manifest digest and the collection failures), record usage, quota and the owner's fields, apply
-    the owner STOP rules and grade (finish). The operator recoveries of c037 and c072 (amendment5.py, amendment6.py) call
-    it with the sealed run/result.json and the verified manifest of their attempt, so all run the same steps. c072 also
-    passes the Claude account its reserve check read (expected_account), as the lane's regrade does."""
+    the owner STOP rules and grade (finish). Amendment 5's c037 recovery (amendment5.py) calls it with the sealed
+    run/result.json and the verified manifest its interrupted process had written, so both run the same steps."""
     record['oom_killed'] = (owner.get('container') or {}).get('oom_killed') is True
     sealed, collection_failures = seal(out)
     if collection_failures:  # stop before reading usage, quota or launch evidence that could not be sealed; nothing
@@ -395,8 +394,7 @@ def owner_returned(out, runtime, verdict_path, record, owner, seal, *, expected_
             if limits['execution'] else
             'model identity ' + owner['identity']['status'].lower()
             if owner['identity']['status'] in ('MISMATCH', 'UNVERIFIED', 'UNKNOWN') else None)
-    return finish(out, runtime, verdict_path, record, plan, stop, expected_account=expected_account,
-                  codex_auth_bytes=codex_auth_bytes)
+    return finish(out, runtime, verdict_path, record, plan, stop, codex_auth_bytes=codex_auth_bytes)
 
 
 def finish(out, runtime, verdict_path, record, plan, stop, *, expected_account=None, codex_auth_bytes=None):

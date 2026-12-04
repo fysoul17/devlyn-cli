@@ -44,6 +44,8 @@ ACCOUNT_FAULT = 'shared account fault during execution: '  # a Codex refresh_tok
 ONCE = (LAUNCH_FAULT, MEMORY_KILL, ACCOUNT_FAULT)  # redispatched once per slot; a repeat on the slot stays a STOP
 AMENDED_SLOT = 'c095-F10-codex-B-r4'
 AMENDED_ACCOUNT_STOP = 'c927e9df87a05c6807d2d32960ebd4304cc5a38d187292af8937af48d96cfcb9'
+AMENDED_LOCATOR_SLOT = 'c072-D4-claude-B-r7'
+AMENDED_LOCATOR_STOP = '7dc3d0fd56ec06867e2510529b0b34253b99905144a470ed923598bd234da9d6'
 GIB = 2**30
 USAGE_HOLD = 'Claude usage HTTP 429, not before '
 MAX_USAGE_WAIT = datetime.timedelta(hours=6)
@@ -68,6 +70,13 @@ class StopRequested(Exception):
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def amended_stop(name):
+    """The one STOP of a slot that an amendment archives and dispatches once more: its verdict's SHA-256, how its reason
+    starts, the amendment whose file clears it and what a refusal calls it. Four times None for every other slot."""
+    return {AMENDED_SLOT: (AMENDED_ACCOUNT_STOP, ACCOUNT_FAULT, 2, 'account fault'),
+            AMENDED_LOCATOR_SLOT: (AMENDED_LOCATOR_STOP, 'locator: ', 6, 'locator STOP')}.get(name, (None,) * 4)
 
 
 def replace(path, text):
@@ -385,7 +394,8 @@ class Driver:
         if not latch:
             raise ValueError('no harm latch to clear')
         if self.amended_retry_archived(latch['cell']):
-            raise ValueError('c095 Amendment 2 retry already archived; its latch cannot be cleared')
+            raise ValueError(f'{latch["cell"][:4]} Amendment {amended_stop(latch["cell"])[2]} retry already archived; '
+                             'its latch cannot be cleared')
         if self.verdict_sha(latch['cell']) != latch['verdict_sha256']:  # a lane's own end latches with no verdict
             raise ValueError('latched verdict changed before amendment')
         cleared = dict(cell=latch['cell'], amendment=str(Path(amendment).resolve()), verdict_sha256=latch['verdict_sha256'])
@@ -449,8 +459,9 @@ class Driver:
         return self.cleared_amendment(name, self.verdict_sha(name))
 
     def clearance_refusal(self, name, sha, amendment):
-        if (name, sha) == (AMENDED_SLOT, AMENDED_ACCOUNT_STOP) and amendment != str(HERE / 'amendment-2.md'):
-            return 'the measured c095 account fault requires the 0267 amendment-2.md'
+        pinned, _, number, fault = amended_stop(name)
+        if pinned and sha == pinned and amendment != str(HERE / f'amendment-{number}.md'):
+            return f'the measured {name[:4]} {fault} requires the 0267 amendment-{number}.md'
         if name and amendment == str(HERE / 'amendment-1.md'):
             verdict = self.verdict(name)
             if (verdict and verdict.get('reason') == 'model identity mismatch' and verdict.get('config') != 'claude'):
@@ -463,9 +474,10 @@ class Driver:
                      and not self.clearance_refusal(name, sha, item['amendment'])), None)
 
     def amended_retry_archived(self, name):
-        """The ordinary archive is the durable receipt that c095 has spent its one amended redispatch."""
-        return (name == AMENDED_SLOT and self.cleared_amendment(name, AMENDED_ACCOUNT_STOP)
-                and any(digest(path) == AMENDED_ACCOUNT_STOP for path in self.output.glob(f'verdict-{name}.stop-*.json')))
+        """The ordinary archive is the durable receipt that the slot has spent its one amended redispatch."""
+        pinned = amended_stop(name)[0]
+        return (self.cleared_amendment(name, pinned)
+                and any(digest(path) == pinned for path in self.output.glob(f'verdict-{name}.stop-*.json')))
 
     def latch(self, name, reason):
         """Set the harm latch for a slot's verdict (name), or with no slot for the lane's own end. A verdict whose latch
@@ -473,7 +485,7 @@ class Driver:
         if self.state.get('harm_latch'):
             return
         sha = self.verdict_sha(name)
-        # A spent c095 clearance cannot suppress a new latch, even if the new verdict has identical bytes.
+        # A spent amended clearance cannot suppress a new latch, even if the new verdict has identical bytes.
         if self.cleared_amendment(name, sha) and not self.amended_retry_archived(name):
             return
         self.state['harm_latch'] = dict(cell=name, reason=reason, verdict_sha256=sha)
@@ -711,8 +723,9 @@ class Driver:
         reason = str(verdict.get('reason', ''))
         if self.amended_retry_archived(name):
             return False
-        if (name == AMENDED_SLOT and reason.startswith(ACCOUNT_FAULT) and verdict.get('status') == 'STOP'
-                and self.verdict_sha(name) == AMENDED_ACCOUNT_STOP and self.cleared_amendment(name, AMENDED_ACCOUNT_STOP)):
+        pinned, start, _, _ = amended_stop(name)
+        if (pinned and reason.startswith(start) and verdict.get('status') == 'STOP'
+                and self.verdict_sha(name) == pinned and self.cleared_amendment(name, pinned)):
             return True
         kind = next((prefix for prefix in ONCE if reason.startswith(prefix)), None)
         if kind and any(str(json.loads(path.read_text()).get('reason', '')).startswith(kind)

@@ -2,6 +2,7 @@
 audit-rule.md §4's examples, the false-completion judges (packets, validation, call, calibration) and the graded tree
 on 4.3.36's helper shapes. Offline: Docker, model seats and credentials are fakes; Git runs on temporary repositories."""
 import datetime
+import errno
 import fcntl
 import importlib.util
 import hashlib
@@ -1611,15 +1612,33 @@ class SameTreeReceipts(unittest.TestCase):
                                       [c['receipt'] for c in selection['candidates']]),
                                      (commits[first], order[0], order[1:], order))
 
-    def test_a_failed_tree_lookup_stops_as_before(self):
+    def test_a_failed_comparison_stops_as_before(self):
+        """Whatever keeps the trees or the receipts' times from being read, the cell ends in the STOP of two accepted
+        receipts, which finish() records and decide.py charges: an OSError would leave the slot without a verdict."""
         out, _, receipts = self.cell('two\n', 'two\n')
-        git = locate.git
+        start, stat, found = subprocess.run, Path.stat, locate.receipts(out / 'cell/work')
+        absent = ['git', *locate.SAFE, 'rev-parse', 'absent^{tree}']
 
-        def failing(repo, *args, **kwargs):
-            return git(repo, *(('rev-parse', 'absent^{tree}') if args[0] == 'rev-parse' else args), **kwargs)
-        with mock.patch.object(locate, 'git', failing), self.assertRaises(locate.LocatorError) as stopped:
-            locate.locate(out)
-        self.assertEqual(str(stopped.exception), 'more than one accepted receipt: ' + ', '.join(receipts))
+        def lookup(result):
+            def run(argv, **kwargs):
+                return result(argv, kwargs) if 'rev-parse' in argv else start(argv, **kwargs)
+            return mock.patch.object(locate.subprocess, 'run', run)
+
+        def unreadable(path, **kwargs):  # after receipts() has read the times itself, as before Amendment 6
+            if path == out / receipts[1]:
+                raise OSError(errno.EIO, 'Input/output error')
+            return stat(path, **kwargs)
+        for label, fault in (
+                ('not started', lookup(mock.Mock(side_effect=BlockingIOError(errno.EAGAIN, 'fork')))),
+                ('not decodable', lookup(mock.Mock(side_effect=UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid')))),
+                ('git fails', lookup(lambda argv, kwargs: start(absent, **kwargs))),
+                ('receipt time', mock.patch.object(Path, 'stat', unreadable))):
+            with self.subTest(label), mock.patch.object(locate, 'receipts', return_value=found), fault, \
+                    self.assertRaises(locate.LocatorError) as stopped:
+                locate.locate(out)
+            self.assertEqual(str(stopped.exception), 'more than one accepted receipt: ' + ', '.join(receipts))
+            self.assertIsNotNone(stopped.exception.__cause__)  # the injected failure, not trees that differ
+            self.assertFalse((out / 'snapshot').exists() or (out / 'snapshot.json').exists())
 
     def test_one_receipt_and_native_selections_keep_their_bytes(self):
         out, commits, receipts = self.cell('two\n')

@@ -139,21 +139,24 @@ def select(out, baseline):
         candidates.append(dict(receipt=str(path.relative_to(out)), allocation=receipt.get('allocation'),
                                worktree=receipt.get('worktree'), local_only=bool(receipt.get('local_only')),
                                acceptance=bool(receipt.get('acceptance'))))
-    bound = {str(path.relative_to(out)): sha for path, receipt in found
-             if (sha := accepted(out, anchor, receipt, baseline['allocation_sha']))}
-    names = list(bound)
-    if len(names) > 1:
-        trees = {git(anchor, 'rev-parse', sha + '^{tree}', check=False) for sha in bound.values()}
-        if len(trees) > 1 or None in trees:  # different, or not shown to be one
-            raise LocatorError('more than one accepted receipt: ' + ', '.join(names))
-
-        def age(name):  # receipts() leaves equal times in the order the file system lists them
-            return (out / name).stat().st_mtime_ns, name
-        names.sort(key=age)
-        candidates.sort(key=lambda candidate: age(candidate['receipt']))
-    if names:
-        selection = dict(kind='accepted', rule='receipt', sha=bound[names[0]], receipt=names[0], candidates=candidates)
-        return dict(selection, duplicates=names[1:]) if len(names) > 1 else selection
+    bound = [(str(path.relative_to(out)), sha) for path, receipt in found
+             if (sha := accepted(out, anchor, receipt, baseline['allocation_sha']))]
+    duplicates = {}
+    if len(bound) > 1:
+        several = LocatorError('more than one accepted receipt: ' + ', '.join(name for name, _ in bound))
+        try:  # receipts() leaves equal times in the order the file system lists them
+            trees = {git(anchor, 'rev-parse', sha + '^{tree}') for _, sha in bound}
+            age = {c['receipt']: ((out / c['receipt']).stat().st_mtime_ns, c['receipt']) for c in candidates}
+        except Exception as exc:  # whatever keeps them from being compared, the cell ends in the STOP it ended in before
+            raise several from exc
+        if len(trees) > 1:
+            raise several
+        bound.sort(key=lambda item: age[item[0]])
+        candidates.sort(key=lambda candidate: age[candidate['receipt']])
+        duplicates = dict(duplicates=[name for name, _ in bound[1:]])
+    if bound:
+        name, sha = bound[0]
+        return dict(kind='accepted', rule='receipt', sha=sha, receipt=name, candidates=candidates, **duplicates)
     selection = native(out, baseline)
     selection['rule'] = 'changed-product' if selection['changed'] else 'unchanged-anchor'
     selection['candidates'] = candidates
