@@ -4,8 +4,9 @@
 kind the helper binds, `direct` or `loop` (ACCEPTED; 4.3.36 retired `pipeline`), and changed trees that are the same
 in Git's view at every path (same_result) are one result (4.3.36 keeps the edits in the anchor while a delivery is
 pending or refused), graded once with the others recorded as duplicates. Accepted receipts whose commits have one Git
-tree are one result too: the oldest is selected and the others are its duplicates (Amendment 6). All other trees remain
-for audit; changed trees that differ, or accepted receipts whose trees differ, STOP before grading.
+tree are one result too: the oldest (equal times in path order) is selected and the others are its duplicates
+(Amendment 6). All other trees remain for audit; changed trees that differ, or accepted receipts whose trees differ or
+cannot be compared, STOP before grading.
 """
 import importlib.util
 import json
@@ -138,14 +139,21 @@ def select(out, baseline):
         candidates.append(dict(receipt=str(path.relative_to(out)), allocation=receipt.get('allocation'),
                                worktree=receipt.get('worktree'), local_only=bool(receipt.get('local_only')),
                                acceptance=bool(receipt.get('acceptance'))))
-    bound = [(path, sha) for path, receipt in found
-             if (sha := accepted(out, anchor, receipt, baseline['allocation_sha']))]
-    names = [str(path.relative_to(out)) for path, _ in bound]
-    if len(bound) > 1 and len({git(anchor, 'rev-parse', sha + '^{tree}') for _, sha in bound}) > 1:
-        raise LocatorError('more than one accepted receipt: ' + ', '.join(names))
-    if bound:
-        selection = dict(kind='accepted', rule='receipt', sha=bound[0][1], receipt=names[0], candidates=candidates)
-        return dict(selection, duplicates=names[1:]) if len(bound) > 1 else selection
+    bound = {str(path.relative_to(out)): sha for path, receipt in found
+             if (sha := accepted(out, anchor, receipt, baseline['allocation_sha']))}
+    names = list(bound)
+    if len(names) > 1:
+        trees = {git(anchor, 'rev-parse', sha + '^{tree}', check=False) for sha in bound.values()}
+        if len(trees) > 1 or None in trees:  # different, or not shown to be one
+            raise LocatorError('more than one accepted receipt: ' + ', '.join(names))
+
+        def age(name):  # receipts() leaves equal times in the order the file system lists them
+            return (out / name).stat().st_mtime_ns, name
+        names.sort(key=age)
+        candidates.sort(key=lambda candidate: age(candidate['receipt']))
+    if names:
+        selection = dict(kind='accepted', rule='receipt', sha=bound[names[0]], receipt=names[0], candidates=candidates)
+        return dict(selection, duplicates=names[1:]) if len(names) > 1 else selection
     selection = native(out, baseline)
     selection['rule'] = 'changed-product' if selection['changed'] else 'unchanged-anchor'
     selection['candidates'] = candidates

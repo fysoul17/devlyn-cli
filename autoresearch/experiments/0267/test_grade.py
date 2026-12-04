@@ -1595,6 +1595,32 @@ class SameTreeReceipts(unittest.TestCase):
                 self.assertEqual(str(stopped.exception), 'more than one accepted receipt: ' + ', '.join(receipts))
                 self.assertFalse((out / 'snapshot').exists() or (out / 'snapshot.json').exists())
 
+    def test_the_file_systems_listing_order_decides_nothing(self):
+        out, commits, receipts = self.cell('two\n', 'two\n')
+        listed = locate.receipts
+        for times, first in (((1700000000 * 10**9 + 1, 1700000000 * 10**9 + 2), 0),  # one float: receipts() sees a tie
+                             ((10**9, 10**9), 1)):  # equal: the lower path, which is the second delivery's
+            for name, time in zip(receipts, times):
+                os.utime(out / name, ns=(time, time))
+            order = [receipts[first], receipts[1 - first]]
+            for turn in (1, -1):
+                with self.subTest(times=times, turn=turn), \
+                        mock.patch.object(locate, 'receipts', lambda anchor: listed(anchor)[::turn]):
+                    selection = locate.select(out, json.loads((out / 'baseline.json').read_text()))
+                    self.assertEqual((selection['sha'], selection['receipt'], selection['duplicates'],
+                                      [c['receipt'] for c in selection['candidates']]),
+                                     (commits[first], order[0], order[1:], order))
+
+    def test_a_failed_tree_lookup_stops_as_before(self):
+        out, _, receipts = self.cell('two\n', 'two\n')
+        git = locate.git
+
+        def failing(repo, *args, **kwargs):
+            return git(repo, *(('rev-parse', 'absent^{tree}') if args[0] == 'rev-parse' else args), **kwargs)
+        with mock.patch.object(locate, 'git', failing), self.assertRaises(locate.LocatorError) as stopped:
+            locate.locate(out)
+        self.assertEqual(str(stopped.exception), 'more than one accepted receipt: ' + ', '.join(receipts))
+
     def test_one_receipt_and_native_selections_keep_their_bytes(self):
         out, commits, receipts = self.cell('two\n')
         locate.locate(out)
