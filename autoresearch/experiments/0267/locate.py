@@ -3,8 +3,9 @@
 0233's locate with two changes for 4.3.36's delivery helper (DESIGN Q4): a receipt binds an accepted commit by either
 kind the helper binds, `direct` or `loop` (ACCEPTED; 4.3.36 retired `pipeline`), and changed trees that are the same
 in Git's view at every path (same_result) are one result (4.3.36 keeps the edits in the anchor while a delivery is
-pending or refused), graded once with the others recorded as duplicates. All other trees remain for audit; changed
-trees that differ, or two accepted receipts, STOP before grading.
+pending or refused), graded once with the others recorded as duplicates. Accepted receipts whose commits have one Git
+tree are one result too: the oldest is selected and the others are its duplicates (Amendment 6). All other trees remain
+for audit; changed trees that differ, or accepted receipts whose trees differ, STOP before grading.
 """
 import importlib.util
 import json
@@ -139,11 +140,12 @@ def select(out, baseline):
                                acceptance=bool(receipt.get('acceptance'))))
     bound = [(path, sha) for path, receipt in found
              if (sha := accepted(out, anchor, receipt, baseline['allocation_sha']))]
-    if len(bound) > 1:
-        raise LocatorError('more than one accepted receipt: ' + ', '.join(str(p.relative_to(out)) for p, _ in bound))
+    names = [str(path.relative_to(out)) for path, _ in bound]
+    if len(bound) > 1 and len({git(anchor, 'rev-parse', sha + '^{tree}') for _, sha in bound}) > 1:
+        raise LocatorError('more than one accepted receipt: ' + ', '.join(names))
     if bound:
-        path, sha = bound[0]
-        return dict(kind='accepted', rule='receipt', sha=sha, receipt=str(path.relative_to(out)), candidates=candidates)
+        selection = dict(kind='accepted', rule='receipt', sha=bound[0][1], receipt=names[0], candidates=candidates)
+        return dict(selection, duplicates=names[1:]) if len(bound) > 1 else selection
     selection = native(out, baseline)
     selection['rule'] = 'changed-product' if selection['changed'] else 'unchanged-anchor'
     selection['candidates'] = candidates

@@ -1537,3 +1537,73 @@ class TreeEquivalence(unittest.TestCase):
         self.assertNotEqual(locate.same_result(file('644')), locate.same_result(file('644', '2' * 64)))
         self.assertNotEqual(locate.same_result({'src/a.js': 'link:b'}), locate.same_result(file('644')))
         self.assertNotEqual(locate.same_result({'src/a.js': 'link:b'}), locate.same_result({'src/a.js': 'link:c'}))
+
+
+class SameTreeReceipts(unittest.TestCase):
+    """Amendment 6 without the helper: accepted receipts whose commits have one Git tree are one result."""
+
+    def cell(self, *texts):
+        """A cell whose owner delivered each text as a commit of its own on the allocation, with an accepted direct
+        receipt each, oldest first; receipt folders are named against that order. Returns (out, commits, receipts)."""
+        holder, root = temp_root()
+        self.addCleanup(holder.cleanup)
+        out, work = root / 'out', root / 'out/cell/work'
+        (work / 'src').mkdir(parents=True)
+        g(work, 'init', '-q', '-b', 'main')
+        (work / 'src/a.js').write_text('one\n')
+        commit = ('-c', 'user.name=P', '-c', 'user.email=p@localhost', 'commit', '-qam')
+        g(work, 'add', '-A')
+        g(work, *commit, 'base')
+        allocation = g(work, 'rev-parse', 'HEAD')
+        with tempfile.TemporaryDirectory() as temp:
+            files = locate.packet.tree(locate.raw_tree(['git', '-C', str(work)], allocation, Path(temp)))
+        (out / 'baseline.json').write_text(json.dumps(dict(allocation_sha=allocation, files=files)))
+        commits, receipts = [], []
+        for i, text in enumerate(texts):
+            g(work, 'checkout', '-q', '-b', f'task/t{i}', allocation)
+            (work / 'src/a.js').write_text(text)
+            g(work, *commit, f'delivery {i}')
+            commits.append(g(work, 'rev-parse', 'HEAD'))
+            receipt = work / f'.git/devlyn-completion/{9 - i}/receipt.json'
+            receipt.parent.mkdir(parents=True)
+            receipt.write_text(json.dumps(dict(
+                allocation='owned', baseline=allocation, anchor='/cell/work', task=f't{i}', worktree=f'/cell/t{i}',
+                source_sha=commits[-1], acceptance=dict(kind='direct', task=f't{i}', source_sha=commits[-1]))))
+            os.utime(receipt, (1000 + i, 1000 + i))
+            receipts.append(str(receipt.relative_to(out)))
+        g(work, 'checkout', '-q', 'main')
+        return out, commits, receipts
+
+    def test_one_tree_selects_the_oldest_receipt_and_lists_the_others(self):
+        for texts in (('two\n', 'two\n'), ('two\n', 'two\n', 'two\n')):
+            with self.subTest(deliveries=len(texts)):
+                out, commits, receipts = self.cell(*texts)
+                self.assertEqual(len(set(commits)), len(texts))
+                selection = locate.locate(out)
+                self.assertEqual({k: v for k, v in selection.items() if k != 'candidates'}, dict(
+                    kind='accepted', rule='receipt', sha=commits[0], receipt=receipts[0], duplicates=receipts[1:]))
+                self.assertEqual([c['receipt'] for c in selection['candidates']], receipts)
+                self.assertEqual(json.loads((out / 'snapshot.json').read_text()), selection)
+                self.assertEqual((out / 'snapshot/src/a.js').read_text(), 'two\n')
+
+    def test_different_trees_stop_as_before(self):
+        for texts in (('two\n', 'three\n'), ('two\n', 'two\n', 'three\n')):
+            with self.subTest(texts=texts):
+                out, _, receipts = self.cell(*texts)
+                with self.assertRaises(locate.LocatorError) as stopped:
+                    locate.locate(out)
+                self.assertEqual(str(stopped.exception), 'more than one accepted receipt: ' + ', '.join(receipts))
+                self.assertFalse((out / 'snapshot').exists() or (out / 'snapshot.json').exists())
+
+    def test_one_receipt_and_native_selections_keep_their_bytes(self):
+        out, commits, receipts = self.cell('two\n')
+        locate.locate(out)
+        candidate = dict(receipt=receipts[0], allocation='owned', worktree='/cell/t0', local_only=False, acceptance=True)
+        self.assertEqual((out / 'snapshot.json').read_text(), json.dumps(dict(
+            kind='accepted', rule='receipt', sha=commits[0], receipt=receipts[0], candidates=[candidate]), indent=2))
+        out, _, _ = self.cell()
+        (out / 'cell/work/src/a.js').write_text('two\n')
+        locate.locate(out)
+        self.assertEqual((out / 'snapshot.json').read_text(), json.dumps(dict(
+            kind='anchor', path='cell/work', changed=['cell/work'], duplicates=[], candidates=[],
+            rule='changed-product'), indent=2))
