@@ -35,8 +35,6 @@ From the reviewed worktree set `X=autoresearch/experiments/0267` and `R=~/.local
 
     **Claude usage holds.** Leave `$R/output/claude-usage-wait.json` in place for the peer lane. The file keeps the later deadline when 429 responses overlap. Its publisher can retry at the recorded UTC time. The peer and any restarted process wait another 120 seconds. After a 429, the receiving process retains its wait in memory if the file is removed or edited. An invalid or unreadable file produces a `usage_wait_ignored` event.
 
-    **Amendment 7 (host, once, after the last cell and before step 19).** When every measured slot has a final verdict and no lane runs, run `python3 $X/amendment7.py "$R/runtime-smoke.json" c072-D4-claude-B-r7.stop-1`. Exit 0 gives `output/c072-D4-claude-B-r7.stop-1` its graded tree and scope result, and steps 19-28 then treat it like every other archived attempt. Exit 1 is a refusal that wrote nothing, with the reason printed. Exit 2, or an interrupted run, means it began but took nothing: the reason is printed, a tree it wrote is moved to `snapshot.partial`, and the lead looks before step 19.
-
 19. **Docker** After the last cell, with no cell running, the D3 witnesses (steps 19-21 may run at once): `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all D3`
 20. **Docker** The D4 witnesses: `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all D4`
 21. **Docker** The F10 witnesses: `NX01_0267_RUNTIME="$R/runtime-smoke.json" python3 $X/results/operator/judge.py run-all F10`

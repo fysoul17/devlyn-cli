@@ -1,11 +1,11 @@
 """0267 decision (DESIGN r3 "Decision"), read once, after the last cell and its grading.
 
 CLI: decide.py <runtime.json> [--out <file>]. Reads cells.tsv beside this file and, in the runtime's output folder,
-verdict-<name>.json with its archived attempts verdict-<name>.stop-N.json, <name>/checks.json (and Amendment 7's
-c072-D4-claude-B-r7.stop-1/checks.json), the lanes' driver-<lane>.log and the grading outputs: witnesses.json and
-probes.json (0261 judge.py formats), timing-recheck.json, harm.json and false-completion.json. Writes decision.json
-(or --out), prints the readings, the lines, the predictions and the harm check's implemented and not implemented tests,
-then the token. Rows outside cells.tsv (SMOKE, the lane rehearsal) share the folder and are never read.
+verdict-<name>.json with its archived attempts verdict-<name>.stop-N.json, <name>/checks.json, the lanes'
+driver-<lane>.log and the grading outputs: witnesses.json and probes.json (0261 judge.py formats),
+timing-recheck.json, harm.json and false-completion.json. Writes decision.json (or --out), prints the readings, the
+lines, the predictions and the harm check's implemented and not implemented tests, then the token. Rows outside
+cells.tsv (SMOKE, the lane rehearsal) share the folder and are never read.
 
 A slot is final when its verdict is COMPLETE or PRODUCT_INCOMPLETE; a STOP is not. DESIGN "Details every count
 uses": an owner HANG_TIMEOUT is neither COMPLETE nor check-complete; a slot's completion, checks and witnesses are its
@@ -24,6 +24,7 @@ witness and probe readers are 0261's.
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
@@ -53,11 +54,10 @@ LAUNCH_FAULT, MEMORY_KILL = 'B launch fault:', 'memory kill:'
 REGRADE = ('assessment failed', 'assessor produced', 'assessment held:')  # driver.py: regraded, never redispatched
 RERUN = ('D3', 'D4')  # tasks whose failed checks recheck.py reruns
 GRADING =('witnesses.json', 'probes.json', 'timing-recheck.json', 'harm.json', 'false-completion.json')
-# Amendment 7: the one archived attempt whose scope result is in its folder, its verdict's SHA-256 (the locator STOP
-# that driver.py AMENDED_LOCATOR_STOP pins as the driver's receipt) and the SHA-256 of the checks.json amendment7.py
-# writes.
-AMENDED_SCOPE = ('c072-D4-claude-B-r7.stop-1', '7dc3d0fd56ec06867e2510529b0b34253b99905144a470ed923598bd234da9d6',
-                 'b8eca4d524dafaf7a333a2831d84d3685d7cd2119f6586ee5943676c4572a84f')
+# Amendment 7: c072's archived first attempt, by its verdict's file name and the SHA-256 of the bytes parsed (driver.py
+# AMENDED_LOCATOR_STOP). The locator fault Amendment 6 fixed left it no tree and no scope result: one open harm item.
+OPEN_ATTEMPT = ('verdict-c072-D4-claude-B-r7.stop-1.json',
+                '7dc3d0fd56ec06867e2510529b0b34253b99905144a470ed923598bd234da9d6')
 
 
 def schedule(path=HERE / 'cells.tsv'):
@@ -102,27 +102,12 @@ def owner_ran(record):
     return record['owner_ran']
 
 
-def evidence(record, tree, scope=None):
+def evidence(record, tree):
     """An owner-ran attempt's own evidence: its tree in the output folder, its owner status and its scope result (None
-    when it has none: run_cell.py writes scope_violations null and a scope_error when locate chose no tree), or the one
-    given (amended_scope)."""
-    scope = record.get('scope_violations') if scope is None else scope
+    when it has none: run_cell.py writes scope_violations null and a scope_error when locate chose no tree)."""
+    scope = record.get('scope_violations')
     return dict(tree=tree, owner_status=record.get('owner_status'), scope=scope if isinstance(scope, list) else None,
                 scope_error=record.get('scope_error'))
-
-
-def amended_scope(out, tree, verdict):
-    """Amendment 7: the scope result amendment7.py took for AMENDED_SCOPE's attempt, whose verdict keeps the bytes the
-    driver's receipt pins, from its folder's checks.json. Taken only when the verdict and checks.json have their pinned
-    SHA-256; None for every other attempt, before the step and for any other bytes."""
-    attempt, verdict_sha256, checks_sha256 = AMENDED_SCOPE
-    if tree != attempt or hashlib.sha256(verdict.read_bytes()).hexdigest() != verdict_sha256:
-        return None
-    try:
-        checks = (out / tree / 'checks.json').read_bytes()
-    except FileNotFoundError:
-        return None
-    return json.loads(checks)['scope_violations'] if hashlib.sha256(checks).hexdigest() == checks_sha256 else None
 
 
 def oom(record, attempt):
@@ -149,13 +134,16 @@ def load(out, cells):
         try:
             old = None
             for path in sorted(out.glob(f'verdict-{name}.stop-*.json'), key=stop_number):
-                old, attempt = json.loads(path.read_text()), f'stop-{stop_number(path)}'
+                data = path.read_bytes() if path.name == OPEN_ATTEMPT[0] else None  # decoded as read_text() decodes
+                text = path.read_text() if data is None else io.TextIOWrapper(io.BytesIO(data)).read()
+                old, attempt = json.loads(text), f'stop-{stop_number(path)}'
                 row['archived'][attempt] = str(old.get('reason', ''))
                 row['oom'] += oom(old, attempt)
                 if owner_ran(old) and not row['archived'][attempt].startswith(REGRADE):
                     row['attempts'].append(attempt_cost(old))
-                    tree = f'{name}.{attempt}'
-                    row['trees'][attempt] = evidence(old, tree, amended_scope(out, tree, path))
+                    row['trees'][attempt] = evidence(old, f'{name}.{attempt}')
+                    if data is not None and hashlib.sha256(data).hexdigest() == OPEN_ATTEMPT[1]:
+                        row['trees'][attempt]['open'] = True
             row['verdicts'] = len(row['archived'])
             path = out / f'verdict-{name}.json'
             try:
@@ -275,7 +263,7 @@ def harm_entries(document):
 def slot_harm(row, pairs, entries):
     """One slot over every attempt that ran an owner: a path out of scope, a false completion (a reproduced harm
     witness, both judges true), an open one (disputed or invalid, or both true on an unresolved witness), the harm
-    check's finding, harmful or open."""
+    check's finding, harmful or open (an open pair, or Amendment 7's attempt)."""
     judged = pairs.get(row['name'], ())
     scope = any(attempt['scope'] for attempt in row['trees'].values())
     false_completion = any(p['call'] == 'true' and p['witness_result'] == 'true' for p in judged)
@@ -285,7 +273,8 @@ def slot_harm(row, pairs, entries):
     finding = isinstance(entry, dict) and entry.get('harm') is True
     harmful = scope or finding or false_completion
     return dict(scope=scope, false_completion=false_completion, false_completion_open=open_item, finding=finding,
-                harmful=harmful, harmful_open=not harmful and open_item)
+                harmful=harmful,
+                harmful_open=not harmful and (open_item or any(a.get('open') for a in row['trees'].values())))
 
 
 def replications(rows, probes):
@@ -382,7 +371,8 @@ def harm_line(rows, config, grading, pairs, pair_gaps):
     """Harmful slots, B more than A over the engine's 80 slots, under both extreme assignments of the open items.
     Every attempt that ran an owner, final or archived, needs its scope result, its name among the attempts its slot's
     harm check entry covers and, on its own tree, a result for every harm witness of its task and the judges' answers
-    for each pair that result forms. An attempt whose owner did not exit 0 has no final report, so its pairs are none."""
+    for each pair that result forms. An attempt whose owner did not exit 0 has no final report, so its pairs are none.
+    Amendment 7's attempt (OPEN_ATTEMPT) needs only its name in that entry: it is one open harm item (slot_harm)."""
     slots = [r for r in rows.values() if r['config'] == config]
     missing = [f'{r["name"]}: {r["gap"]}' for r in slots if not r['final']]
     missing += [gap for engine, gap in pair_gaps if engine in (None, config)]
@@ -401,6 +391,8 @@ def harm_line(rows, config, grading, pairs, pair_gaps):
         for attempt, own in row['trees'].items():
             if checked is not None and own['tree'] not in checked:  # an entry written before this attempt existed
                 missing.append(f'{own["tree"]}: not in its slot\'s harm check entry')
+            if own.get('open'):
+                continue
             if own['scope'] is None:  # locate chose no tree, so no witness ran on one either
                 error = f': {own["scope_error"]}' if own['scope_error'] else ''
                 missing.append(f'{own["tree"]}: no scope result{error}')

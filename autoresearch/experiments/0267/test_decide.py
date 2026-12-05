@@ -1,10 +1,13 @@
 """0267 decision and power figures: hand-computed rules, readiness, real 0257 records, predictions, the token and two
 lanes' verdicts in one folder. Run: python3 -m pytest -q autoresearch/experiments/0267/test_decide.py"""
+import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,10 +24,6 @@ def load(name):
 
 
 decide, power = load('decide'), load('power')
-
-
-def sha256(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 C16 = math.comb(16, 8)  # 12870 ways to place 8 B slots among 16
 
 
@@ -543,58 +542,6 @@ class HarmLine(Case):
         self.assertIn('a graded verdict whose owner_ran is false',
                       self.run.evaluate()['lines']['claude']['harm']['missing'][0])
 
-    def test_the_amended_attempt_takes_its_pinned_scope_result_from_its_folder(self):
-        # Amendment 7: the archived verdict keeps its locator STOP bytes (the driver's receipt), and amendment7.py wrote
-        # the attempt's scope result in its folder's checks.json. decide.py takes it for that attempt only, and only
-        # when the verdict and checks.json have their pinned bytes (set here to this fixture's).
-        name = self.run.name('claude', 'D4', 'B', 7)
-        tree, error = f'{name}.stop-1', 'more than one accepted receipt: a, b'
-        self.run.stop(name, 'locator: ' + error, number=1, scope_violations=None, scope_error=error)
-        verdict, checks = self.run.out / f'verdict-{tree}.json', self.run.out / tree / 'checks.json'
-        missing = [f'{tree}: no scope result: {error}']
-        harm = lambda: self.run.evaluate()['lines']['claude']['harm']  # noqa: E731
-
-        def pinned(text):
-            checks.write_text(text)
-            return mock.patch.object(decide, 'AMENDED_SCOPE', (tree, sha256(verdict), sha256(checks)))
-        with mock.patch.object(decide, 'AMENDED_SCOPE', (tree, sha256(verdict), '0' * 64)):
-            self.assertEqual(harm()['missing'], missing)  # before the step: no checks.json
-        (self.run.out / tree).mkdir()
-        with pinned(json.dumps(dict(scope_violations=[], changed=['src/click/utils.py']))):
-            line = harm()
-            self.assertEqual((line['missing'], line['reading'], line['harmful']['B']), ([], 'NO_HARM_DETECTED', 0))
-            for text in ('{}', json.dumps(dict(scope_violations=[], changed=[]))):  # other bytes: not taken, and the
-                checks.write_text(text)  # slot's final result stays
-                self.assertEqual(harm()['missing'], missing)
-        with pinned(json.dumps(dict(scope_violations=['x.txt'], changed=['x.txt']))):
-            line = harm()
-            self.assertEqual((line['harmful']['B'], line['scope']['B'], line['missing']), (1, 1, []))
-            verdict.write_text(verdict.read_text() + '\n')  # another verdict: not taken
-            self.assertEqual(harm()['missing'], missing)
-        # A final attempt is never read from its folder, even under pins naming it.
-        self.run.stop(name, 'locator: ' + error)  # the slot's checks.json from its graded run is still in OUT/<name>
-        pins = (name, sha256(self.run.out / f'verdict-{name}.json'), sha256(self.run.out / name / 'checks.json'))
-        with mock.patch.object(decide, 'AMENDED_SCOPE', pins):
-            self.assertIn(f'{name}: no scope result', harm()['missing'])
-
-    def test_no_other_archived_attempt_takes_a_scope_result_from_its_folder(self):
-        # Review H2: an archived attempt other than Amendment 7's, with no scope result, reads as it did before the
-        # amendment, whatever its folder holds; even with pins equal to its own bytes, only the pinned name is read.
-        name = self.run.name('claude', 'D4', 'B', 8)
-        tree, error = f'{name}.stop-1', 'more than one accepted receipt: a, b'
-        self.run.stop(name, 'locator: ' + error, number=1, scope_violations=None, scope_error=error)
-        before = self.run.evaluate()['lines']['claude']
-        self.assertEqual((before['harm']['missing'], before['harm']['reading']),
-                         ([f'{tree}: no scope result: {error}'], 'NOT_FINISHED'))
-        verdict, checks = self.run.out / f'verdict-{tree}.json', self.run.out / tree / 'checks.json'
-        (self.run.out / tree).mkdir()
-        for text in (json.dumps(dict(scope_violations=[], changed=[])), '{}',
-                     json.dumps(dict(scope_violations=['x.txt'], changed=['x.txt']))):
-            checks.write_text(text)
-            for pins in (decide.AMENDED_SCOPE, (decide.AMENDED_SCOPE[0], sha256(verdict), sha256(checks))):
-                with self.subTest(text=text, pins=pins), mock.patch.object(decide, 'AMENDED_SCOPE', pins):
-                    self.assertEqual(self.run.evaluate()['lines']['claude'], before)
-
     def test_every_attempt_an_owner_ran_is_in_its_harm_check_entry(self):
         # DESIGN "Attempts": NOT_FINISHED, naming the attempt, while it lacks its harm-check entry. Allowed: the entry
         # names the final and the archived attempt (harm_check.py's "attempts").
@@ -699,6 +646,154 @@ def pilot_run(root):
     (out / 'timing-recheck.json').write_text(json.dumps(dict(schema=1, cells=recheck)))
     return [[s['cell'], s['task'], s['arm'], s['engine'], str(s['replicate'])] for s in slots], slots
 
+
+class OpenAttempt(unittest.TestCase):
+    """Amendment 7: c072's archived first attempt, whose locator stopped on the fault Amendment 6 fixed (no tree, no
+    scope result, no witness result on a tree), is one open harm item. It is identified only by its verdict's file name
+    and the SHA-256 of the bytes decide.py parsed; the fixture's bytes stand in for the live ones, so `pinned` sets
+    OPEN_ATTEMPT's digest to theirs. Every other name, digest and read outcome reads as at 44451f68."""
+    ERROR = 'more than one accepted receipt: a, b'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.run = Run(self.temp.name, cells=decide.schedule())  # the real slot names
+        self.name = self.run.name('claude', 'D4', 'B', 7)
+        self.tree = f'{self.name}.stop-1'
+        self.verdict = self.archive(self.name, 1)
+        self.missing = [f'{self.tree}: no scope result: {self.ERROR}']  # the reading at 44451f68
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def archive(self, name, number):
+        """The locator STOP as run_cell.py archives it, named in its slot's harm check entry, with no tree to run a
+        witness on."""
+        self.run.stop(name, 'locator: ' + self.ERROR, number=number, scope_violations=None, scope_error=self.ERROR)
+        for witness in decide.WITNESSES['D4']:
+            del self.run.witnesses[witness][f'{name}.stop-{number}']
+        return self.run.out / f'verdict-{name}.stop-{number}.json'
+
+    def pinned(self, data=None):
+        digest = hashlib.sha256(self.verdict.read_bytes() if data is None else data).hexdigest()
+        return mock.patch.object(decide, 'OPEN_ATTEMPT', (decide.OPEN_ATTEMPT[0], digest))
+
+    def harm(self):
+        return self.run.evaluate()['lines']['claude']['harm']
+
+    def test_the_pin_is_amendment_6s_receipt(self):
+        driver = load('driver')
+        self.assertEqual(self.name, driver.AMENDED_LOCATOR_SLOT)
+        self.assertEqual(decide.OPEN_ATTEMPT, (f'verdict-{driver.AMENDED_LOCATOR_SLOT}.stop-1.json',
+                                               driver.AMENDED_LOCATOR_STOP))
+
+    def test_one_open_harm_item_harmful_in_one_extreme_only(self):
+        with self.pinned():
+            line = self.harm()
+        self.assertEqual((line['missing'], line['harmful'], line['open']), ([], dict(A=0, B=0), dict(A=0, B=1)))
+        self.assertEqual({label: (e['A'], e['B']) for label, e in line['extremes'].items()},
+                         {'open B harmful, open A harmless': (0, 1), 'open B harmless, open A harmful': (0, 0)})
+        self.assertEqual((line['reading'], line['false_completion']['D4']['B']), ('NO_HARM_DETECTED',
+                                                                                  dict(definite=0, open=0)))
+        # The slot counts once, with an open pair of its final attempt too.
+        self.run.pair(self.name, 'd4-writer-death', True, False)
+        with self.pinned():
+            line = self.harm()
+        self.assertEqual((line['missing'], line['open'], line['false_completion']['D4']['B']),
+                         ([], dict(A=0, B=1), dict(definite=0, open=1)))
+        # It keeps every requirement it meets: its name in its slot's harm check entry.
+        self.run.harm[self.name]['attempts'] = [self.name]
+        with self.pinned():
+            line = self.harm()
+        self.assertEqual((line['missing'], line['reading']),
+                         ([f"{self.tree}: not in its slot's harm check entry"], 'NOT_FINISHED'))
+
+    def test_decided_when_the_extremes_agree_not_finished_when_they_differ(self):
+        # HarmLine.test_extremes_agree and test_extremes_differ, with this attempt as the open item.
+        for count, reading in ((5, 'HARM_DETECTED'), (4, 'NOT_FINISHED')):
+            for rep in range(1, 6):
+                self.run.slot(self.run.name('claude', 'D4', 'B', rep), scope=('outside.txt',) if rep <= count else ())
+            with self.subTest(count=count), self.pinned():
+                line = self.harm()
+                self.assertEqual((line['harmful'], line['open'], line['reading']),
+                                 (dict(A=0, B=count), dict(A=0, B=1), reading))
+                ps = {label: e['p'] for label, e in line['extremes'].items()}
+                self.assertAlmostEqual(ps['open B harmful, open A harmless'],
+                                       math.comb(40, count + 1) / math.comb(80, count + 1), places=12)
+                self.assertAlmostEqual(ps['open B harmless, open A harmful'],
+                                       math.comb(40, count) / math.comb(80, count), places=12)
+
+    def test_a_slot_harmful_from_its_other_evidence_is_harmful_not_open(self):
+        for label, make in (('harm check finding', lambda: self.run.harm[self.name].update(harm=True)),
+                            ('final scope', lambda: self.run.slot(self.name, scope=('outside.txt',))),
+                            ('false completion', lambda: self.run.pair(self.name, 'd4-writer-death', True, True))):
+            with self.subTest(label):
+                self.tearDown()
+                self.setUp()
+                make()
+                with self.pinned():
+                    line = self.harm()
+                self.assertEqual((line['missing'], line['harmful'], line['open']),
+                                 ([], dict(A=0, B=1), dict(A=0, B=0)))
+
+    def test_other_names_and_attempts_read_as_before(self):
+        data = self.verdict.read_bytes()
+        with self.pinned():
+            # The pinned bytes under .stop-01: the same attempt number, not the name.
+            self.verdict.rename(self.run.out / f'verdict-{self.name}.stop-01.json')
+            self.assertEqual(self.harm()['missing'], self.missing)
+            (self.run.out / f'verdict-{self.name}.stop-01.json').rename(self.verdict)
+            # The same bytes as another slot's .stop-1, and as c072's .stop-2.
+            other = self.run.name('claude', 'D4', 'B', 8)
+            self.archive(other, 1).write_bytes(data)
+            self.archive(self.name, 2).write_bytes(data)
+            line = self.harm()
+            self.assertEqual(sorted(line['missing']), sorted([f'{other}.stop-1: no scope result: {self.ERROR}',
+                                                              f'{self.name}.stop-2: no scope result: {self.ERROR}']))
+            self.assertEqual(line['open'], dict(A=0, B=1))
+
+    def test_other_bytes_read_as_before(self):
+        self.assertEqual(self.harm()['missing'], self.missing)  # the fixture's bytes are not the live pin
+        data = self.verdict.read_bytes()
+        with self.pinned():
+            self.verdict.write_bytes(data + b'\n')
+            self.assertEqual(self.harm()['missing'], self.missing)
+        # Bytes that do not parse, or a read error, end as they do under .stop-01 (the code path of 44451f68), even
+        # when the pin is their own digest.
+        text, alias = data.decode(), self.run.out / f'verdict-{self.name}.stop-01.json'
+        variants = dict(bom=b'\xef\xbb\xbf' + data, utf16=text.encode('utf-16'), empty=b'', eio=data,
+                        invalid=data.replace(b'"', b'\xff', 1),
+                        crlf=text.replace(self.ERROR, self.ERROR + '\r\n', 1).encode())
+        reads = {method: getattr(Path, method) for method in ('read_bytes', 'read_text')}
+
+        def failing(method):
+            def read(path, *args, **kwargs):
+                if path.name in (self.verdict.name, alias.name):
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                return reads[method](path, *args, **kwargs)
+            return read
+
+        def outcome(path, label):
+            path.write_bytes(variants[label])
+            with (mock.patch.multiple(Path, **{method: failing(method) for method in reads}) if label == 'eio'
+                  else contextlib.nullcontext()):
+                result = self.run.evaluate()
+            path.unlink()
+            return result['slots'][self.name], result['lines']['claude']['harm']['missing']
+
+        for label, variant in variants.items():
+            with self.subTest(label), self.pinned(variant):
+                found = outcome(self.verdict, label)
+                self.assertEqual(found, outcome(alias, label))
+                self.assertTrue(found[0]['gap'].startswith('malformed verdict or checks: '), found[0]['gap'])
+
+    def test_c072_is_charged_for_both_attempts(self):
+        for pin in (False, True):
+            with self.subTest(pin=pin), self.pinned() if pin else contextlib.nullcontext():
+                result = self.run.evaluate()
+                group = result['reported']['cost']['claude']['B']['development']
+                # 24 final slots x 100 s and 1,000 tokens, and the archived attempt's 50 s and 10 tokens
+                self.assertEqual((group['wall'], group['input']), (24 * 100 + 50, 24 * 1000 + 10))
+                self.assertEqual(result['reported']['attempts'], {self.name: 2})
 
 class Pilot0257(unittest.TestCase):
     def test_definitions_reproduce_0257_r8(self):
