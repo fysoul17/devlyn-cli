@@ -1,12 +1,11 @@
 """0267 decision (DESIGN r3 "Decision"), read once, after the last cell and its grading.
 
 CLI: decide.py <runtime.json> [--out <file>]. Reads cells.tsv beside this file and, in the runtime's output folder,
-verdict-<name>.json with its archived attempts verdict-<name>.stop-N.json, <name>/checks.json (and an archived
-attempt's <name>.stop-N/checks.json when its verdict has no scope result: Amendment 7), the lanes' driver-<lane>.log
-and the grading outputs: witnesses.json and probes.json (0261 judge.py formats), timing-recheck.json, harm.json and
-false-completion.json. Writes decision.json (or --out), prints the readings, the lines, the predictions and the harm
-check's implemented and not implemented tests, then the token. Rows outside cells.tsv (SMOKE, the lane rehearsal)
-share the folder and are never read.
+verdict-<name>.json with its archived attempts verdict-<name>.stop-N.json, <name>/checks.json (and Amendment 7's
+c072-D4-claude-B-r7.stop-1/checks.json), the lanes' driver-<lane>.log and the grading outputs: witnesses.json and
+probes.json (0261 judge.py formats), timing-recheck.json, harm.json and false-completion.json. Writes decision.json
+(or --out), prints the readings, the lines, the predictions and the harm check's implemented and not implemented tests,
+then the token. Rows outside cells.tsv (SMOKE, the lane rehearsal) share the folder and are never read.
 
 A slot is final when its verdict is COMPLETE or PRODUCT_INCOMPLETE; a STOP is not. DESIGN "Details every count
 uses": an owner HANG_TIMEOUT is neither COMPLETE nor check-complete; a slot's completion, checks and witnesses are its
@@ -23,6 +22,7 @@ COMPLETE, the row results and the 0256 cost sums are 0257's decide.py; the one-s
 witness and probe readers are 0261's.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -53,6 +53,11 @@ LAUNCH_FAULT, MEMORY_KILL = 'B launch fault:', 'memory kill:'
 REGRADE = ('assessment failed', 'assessor produced', 'assessment held:')  # driver.py: regraded, never redispatched
 RERUN = ('D3', 'D4')  # tasks whose failed checks recheck.py reruns
 GRADING =('witnesses.json', 'probes.json', 'timing-recheck.json', 'harm.json', 'false-completion.json')
+# Amendment 7: the one archived attempt whose scope result is in its folder, its verdict's SHA-256 (the locator STOP
+# that driver.py AMENDED_LOCATOR_STOP pins as the driver's receipt) and the SHA-256 of the checks.json amendment7.py
+# writes.
+AMENDED_SCOPE = ('c072-D4-claude-B-r7.stop-1', '7dc3d0fd56ec06867e2510529b0b34253b99905144a470ed923598bd234da9d6',
+                 'b8eca4d524dafaf7a333a2831d84d3685d7cd2119f6586ee5943676c4572a84f')
 
 
 def schedule(path=HERE / 'cells.tsv'):
@@ -97,16 +102,27 @@ def owner_ran(record):
     return record['owner_ran']
 
 
-def evidence(record, tree, folder=None):
+def evidence(record, tree, scope=None):
     """An owner-ran attempt's own evidence: its tree in the output folder, its owner status and its scope result (None
-    when it has none: run_cell.py writes scope_violations null and a scope_error when locate chose no tree). An archived
-    attempt (folder) whose verdict has none takes the one run_cell.stop_evidence later wrote in its checks.json:
-    Amendment 7's c072-D4-claude-B-r7.stop-1, whose verdict keeps the bytes the driver's receipt pins."""
-    scope = record.get('scope_violations')
-    if scope is None and folder is not None and (folder / 'checks.json').is_file():
-        scope = json.loads((folder / 'checks.json').read_text())['scope_violations']
+    when it has none: run_cell.py writes scope_violations null and a scope_error when locate chose no tree), or the one
+    given (amended_scope)."""
+    scope = record.get('scope_violations') if scope is None else scope
     return dict(tree=tree, owner_status=record.get('owner_status'), scope=scope if isinstance(scope, list) else None,
                 scope_error=record.get('scope_error'))
+
+
+def amended_scope(out, tree, verdict):
+    """Amendment 7: the scope result amendment7.py took for AMENDED_SCOPE's attempt, whose verdict keeps the bytes the
+    driver's receipt pins, from its folder's checks.json. Taken only when the verdict and checks.json have their pinned
+    SHA-256; None for every other attempt, before the step and for any other bytes."""
+    attempt, verdict_sha256, checks_sha256 = AMENDED_SCOPE
+    if tree != attempt or hashlib.sha256(verdict.read_bytes()).hexdigest() != verdict_sha256:
+        return None
+    try:
+        checks = (out / tree / 'checks.json').read_bytes()
+    except FileNotFoundError:
+        return None
+    return json.loads(checks)['scope_violations'] if hashlib.sha256(checks).hexdigest() == checks_sha256 else None
 
 
 def oom(record, attempt):
@@ -138,7 +154,8 @@ def load(out, cells):
                 row['oom'] += oom(old, attempt)
                 if owner_ran(old) and not row['archived'][attempt].startswith(REGRADE):
                     row['attempts'].append(attempt_cost(old))
-                    row['trees'][attempt] = evidence(old, f'{name}.{attempt}', out / f'{name}.{attempt}')
+                    tree = f'{name}.{attempt}'
+                    row['trees'][attempt] = evidence(old, tree, amended_scope(out, tree, path))
             row['verdicts'] = len(row['archived'])
             path = out / f'verdict-{name}.json'
             try:
