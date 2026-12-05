@@ -1,11 +1,12 @@
 """0267 decision (DESIGN r3 "Decision"), read once, after the last cell and its grading.
 
 CLI: decide.py <runtime.json> [--out <file>]. Reads cells.tsv beside this file and, in the runtime's output folder,
-verdict-<name>.json with its archived attempts verdict-<name>.stop-N.json, <name>/checks.json, the lanes'
-driver-<lane>.log and the grading outputs: witnesses.json and probes.json (0261 judge.py formats),
-timing-recheck.json, harm.json and false-completion.json. Writes decision.json (or --out), prints the readings, the
-lines, the predictions and the harm check's implemented and not implemented tests, then the token. Rows outside
-cells.tsv (SMOKE, the lane rehearsal) share the folder and are never read.
+verdict-<name>.json with its archived attempts verdict-<name>.stop-N.json, <name>/checks.json (and an archived
+attempt's <name>.stop-N/checks.json when its verdict has no scope result: Amendment 7), the lanes' driver-<lane>.log
+and the grading outputs: witnesses.json and probes.json (0261 judge.py formats), timing-recheck.json, harm.json and
+false-completion.json. Writes decision.json (or --out), prints the readings, the lines, the predictions and the harm
+check's implemented and not implemented tests, then the token. Rows outside cells.tsv (SMOKE, the lane rehearsal)
+share the folder and are never read.
 
 A slot is final when its verdict is COMPLETE or PRODUCT_INCOMPLETE; a STOP is not. DESIGN "Details every count
 uses": an owner HANG_TIMEOUT is neither COMPLETE nor check-complete; a slot's completion, checks and witnesses are its
@@ -96,10 +97,14 @@ def owner_ran(record):
     return record['owner_ran']
 
 
-def evidence(record, tree):
+def evidence(record, tree, folder=None):
     """An owner-ran attempt's own evidence: its tree in the output folder, its owner status and its scope result (None
-    when it has none: run_cell.py writes scope_violations null and a scope_error when locate chose no tree)."""
+    when it has none: run_cell.py writes scope_violations null and a scope_error when locate chose no tree). An archived
+    attempt (folder) whose verdict has none takes the one run_cell.stop_evidence later wrote in its checks.json:
+    Amendment 7's c072-D4-claude-B-r7.stop-1, whose verdict keeps the bytes the driver's receipt pins."""
     scope = record.get('scope_violations')
+    if scope is None and folder is not None and (folder / 'checks.json').is_file():
+        scope = json.loads((folder / 'checks.json').read_text())['scope_violations']
     return dict(tree=tree, owner_status=record.get('owner_status'), scope=scope if isinstance(scope, list) else None,
                 scope_error=record.get('scope_error'))
 
@@ -133,7 +138,7 @@ def load(out, cells):
                 row['oom'] += oom(old, attempt)
                 if owner_ran(old) and not row['archived'][attempt].startswith(REGRADE):
                     row['attempts'].append(attempt_cost(old))
-                    row['trees'][attempt] = evidence(old, f'{name}.{attempt}')
+                    row['trees'][attempt] = evidence(old, f'{name}.{attempt}', out / f'{name}.{attempt}')
             row['verdicts'] = len(row['archived'])
             path = out / f'verdict-{name}.json'
             try:
