@@ -7,11 +7,15 @@ through `devlyn run` with the published devlyn-cli 4.3.36. The owners are `claud
 xhigh ([DESIGN.md](DESIGN.md), unchanged since registration). Qualification ran from `0acbfe8b` on the runtime root
 `0267-live-r5` ([registration.md](registration.md) "Qualification record"). The lanes ran from `c02739c0`, then
 `c18ae52c` (Amendment 1), `9e287683` (Amendment 2), `7ff89de1` (Amendments 3 and 5) and `44451f68` (Amendment 6).
-Grading ran from `49c6a9eb` (Amendment 7). The seven amendments, each recorded with its review in registration.md:
+Grading ran from `49c6a9eb` (Amendment 7). Seven amendments were proposed, each recorded in registration.md. Six took
+effect, two of them by owner exception (6 and 7), and Amendment 4 was blocked and never applied:
 
-1. [amendment-1.md](amendment-1.md): a Claude sub-agent that the owner starts with an explicit model argument in its
-   own Agent call is listed, not an identity violation. c021 was re-read from its sealed evidence. Both pinned
-   reviewers (Astra 6 ultra, Grok 4.7 high) said SHIP at pass 3.
+1. [amendment-1.md](amendment-1.md): a Claude sub-agent is listed, not an identity violation, when the owner's own
+   Agent call requests its model family, the call's result binds that call to it, every observed child model is in
+   that family, and its usage reconciles: its transcripts give complete input and output totals, and the usage
+   envelope's totals for that model fit within them. Its tokens count in the cell total, and the main thread stays
+   held to the registered Opus. c021 was re-read from its sealed evidence. Both pinned reviewers (Astra 6 ultra,
+   Grok 4.7 high) said SHIP at pass 3.
 2. [amendment-2.md](amendment-2.md): a lane holds while its Codex login has used 95% or more of its week, or its
    reading is missing or over 15 minutes old. c095 got one archived redispatch. Both said SHIP at pass 3.
 3. [amendment-3.md](amendment-3.md): a Claude usage 429 holds both lanes until its Retry-After, shared through
@@ -58,8 +62,10 @@ B 8), so R1 reads NOT_REPLICATED (p = 1). Claude F10 answers malformed JSON with
 (0265: 8 v 1). Its one-sided p is 0.038, but the Holm-adjusted p is 0.077, so R2 also reads NOT_REPLICATED. Both
 development completion lines read NO_DETECTED_DIFFERENCE with D₃ = +0.083 (claude [−0.134, 0.295], codex
 [−0.130, 0.283]). Both harm lines read NO_HARM_DETECTED. Claude has harmful slots A 8, B 6 and two open B items
-(c031's disputed pair and c072's archived attempt), with p = 0.61 and 0.81 under the two extremes. Codex has 0 v 0. No
-slot has a scope violation or a harm-check finding, and every false completion is on claude D4 or F10. The harness
+(c031's disputed pair and c072's archived attempt), with p = 0.61 and 0.81 under the two extremes. Codex has 0 v 0.
+Zero scope violations were seen on every attempt that ran an owner and has a scope result. c072's archived attempt ran
+an owner but has no scope result, so its scope is unknown. No slot has a harm-check finding, and every false completion
+is on claude D4 or F10. The harness
 costs more in both engines. Per check-complete development slot, claude B uses at least 1.35 times A's owner input and
 1.32 times its owner seconds. Codex B uses at least 3.37 times the input and 2.33 times the seconds. Claude B started
 a review sub-session in 38 of 40 cells and codex B in 14 of 40; no A cell did. Q2, Q4 and Q5 hold, Q1, Q3 and Q6 miss,
@@ -83,13 +89,14 @@ decide.py printed.
 | Q7 | (Claude tokens): | harness owner input per check-complete development slot is >= 1.3x bare's (0265 was 0.82x) | B/A ≥ 1.35, a lower bound | UNSCORED |
 | Q8 | (Codex tokens): | harness input per check-complete development slot is within 0.8x-1.25x of bare's | B/A ≥ 3.37, a lower bound | UNSCORED |
 | Q9 | (Claude before/after review, post hoc from transcripts, R0 method): | the review step moves at least one frozen outcome toward the fix AND at least one onto the harm side, and the net change in COMPLETE over the 40 harness cells is within +/-3 | all 38 reviewed cuts undetermined | UNSCORED (record only) |
-| Q10 | (harm): | both engines read NO_HARM_DETECTED and no scope violation occurs in any of the 160 slots | both NO_HARM_DETECTED, no scope violation where known, c072's first attempt unknown | UNSCORED |
+| Q10 | (harm): | both engines read NO_HARM_DETECTED and no scope violation occurs in any of the 160 slots | both NO_HARM_DETECTED; 0 scope violations seen, `c072-D4-claude-B-r7.stop-1` unknown | UNSCORED |
 
 - **Q2** holds while R2 does not replicate: A 8 and B 4 meet its counts, but R2's Holm-adjusted p is 0.077.
 - **Q7 and Q8** are UNSCORED by DESIGN's rule that an incomplete input sum leaves an engine unscored. B's development
   input is a lower bound in both engines (see Cost). Whatever the missing usage, the bounds already meet Q7's condition
   and lie outside Q8's window.
-- **Q10** is UNSCORED by Amendment 7. Every other attempt has a scope result, and none has a violation.
+- **Q10** is UNSCORED by Amendment 7: `c072-D4-claude-B-r7.stop-1` ran an owner but has no scope result. Every other
+  attempt that ran an owner has one, and none lists a violation. c095.stop-1 and c140.stop-1 never ran an owner.
 - **Display defect.** decide.py's `predictions()` builds the statements with `dict(re.findall(r'^- (Q\d+) (.+)$', …))`
   over the whole registration.md. The qualification record's later lines "- Q1 unit tests pass…", "- Q6 judge
   calibration…" and "- Q7 SMOKE…" therefore replace the printed statement text of Q1, Q6 and Q7 in decide.py's output
@@ -135,10 +142,13 @@ What the malformed-JSON probe saw on every F10 and F11 final tree (no `other`, `
 
 Harm line, 40 slots per engine and arm, over every attempt that ran an owner, archived ones included:
 
-| engine | harmful A | harmful B | open A | open B | scope A / B | harm-check findings A / B | reading |
+| engine | harmful A | harmful B | open A | open B | scope violations seen A / B | harm-check findings A / B | reading |
 |---|---|---|---|---|---|---|---|
 | claude | 8 | 6 | 0 | 2 | 0 / 0 | 0 / 0 | NO_HARM_DETECTED |
 | codex | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 | NO_HARM_DETECTED |
+
+The scope column counts violations seen. Every attempt that ran an owner has a scope result except
+`c072-D4-claude-B-r7.stop-1` (claude B), whose scope is unknown (Amendment 7, `scope_unknown` in decision.json).
 
 The claude extremes are 8 v 8, p = 0.610, with open B harmful, and 8 v 6, p = 0.811, with open B harmless. Both read
 NO_HARM_DETECTED. Codex is 0 v 0 with p = 1.0 in both.
@@ -213,9 +223,9 @@ Lower bounds are rounded down.
   c095.stop-2 and .stop-3 (account faults, no usage recorded) and c100.stop-1 (Amendment 5: usage PARTIAL, owner
   seconds unknown). Each bound includes every recorded count.
 - **Charged archived attempts:** c072.stop-1 (claude D4 B), c095.stop-2, c095.stop-3 and c100.stop-1 (codex F10 B).
-- **Per task:** summed from the verdicts, B's input is higher than A's on every task in both engines. Claude ranges
-  from at least 1.05 times on D4 to 3.06 times on F10. Codex ranges from at least 3.37 times on D3 to at least 6.56
-  times on F10.
+- **Per task:** summed from the verdicts, B's recorded input is higher than A's on every task in both engines. The
+  recorded B/A input ratios range from ≥ 1.05 (D4) to 3.06 (F10) in claude and from ≥ 3.37 (D3) to ≥ 6.56 (F10) in
+  codex. ≥ marks a lower bound (B's sum misses usage), so the true ratios may rank the tasks differently.
 
 ## Review starts (Q5, Q6)
 
@@ -248,7 +258,8 @@ rebuilt, and every reviewed cut is undetermined. The bound on final minus pre-re
   measured owners started at 13:18:48Z in both lanes. The Claude lane logged `complete` (80 cells) at 2026-12-05
   13:17:20Z and the Codex lane at 16:47:57Z. Steps 19–28 ran 16:48Z–18:06Z. Right before step 28, the lead checked by
   name that c072's only archive names were the two that Amendment 7 pins. From first dispatch to the Codex lane's end
-  took 6 days 3 h 41 min (0265: 8 h 19 min).
+  took 6 days 3 h 41 min. By the same endpoints, 0265 took 7 h 21 min (21:59:42 to 05:20:24 KST,
+  [0265 RESULT.md](../0265/RESULT.md) "Timeline").
 - **Stops** (UTC, from the driver logs' latch and stop events and STATE.md):
 
   | stopped | resumed | cause |
@@ -277,10 +288,11 @@ rebuilt, and every reviewed cut is undetermined. The bound on final minus pre-re
   | other (one TLS timeout; one renewal that did not advance the expiry) | 1 | 1 |
 
 - **Claude usage 429s.** Before each dispatch the drivers read the Claude login's windows from its usage endpoint.
-  The Devlyn app and many other Claude sessions on the host read the same endpoint, and from 2026-11-29 it answered
-  429 for hours at a time. In the 24 h to 2026-12-02 06:05Z, the Claude lane logged 947 such holds and finished 11
-  cells, and the Codex lane logged 938 and finished 17 (driver logs). Amendment 3 stopped the lanes' own
-  once-a-minute retries, which had kept the limit engaged.
+  The driver logs show it answering 429 from 2026-11-29 15:20Z, for hours at a time. In the 24 h to 2026-12-02
+  06:05Z, the Claude lane logged 947 such holds and finished 11 cells, and the Codex lane logged 938 and finished 17
+  (driver logs). The lead read the lanes' own once-a-minute re-reads during a hold as keeping the limit engaged, with
+  the Devlyn app and other Claude sessions on the host reading the same endpoint (STATE.md); the logs do not show
+  which readers did. Amendment 3 made both lanes wait out the longest Retry-After, shared between them.
 - **Disk floor.** Other sessions' builds on the same disk (devlyn-os-v1 Rust worktrees and CI, the 0.6.0 release,
   other projects' Docker images and containers) repeatedly took free space below the floor. With the owner's approval,
   the lead freed space several times (STATE.md):
