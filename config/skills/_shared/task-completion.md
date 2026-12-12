@@ -224,7 +224,7 @@ Report verification, delivery and checkout reconciliation separately. A delivery
 error does not rewrite an accepted product result; unperformed verification
 must never be reported as accepted.
 
-When a pin chose who implemented or who reviewed, the report says so in one line: the names, and for a pinned reviewer that could not start, why.
+When a pin chose who implemented or who reviewed, the report says so in one line: the names, for each pinned reviewer the exact model it ran on, and for one that could not start, why.
 
 ## Yield and retain recoverability
 
