@@ -285,12 +285,17 @@ def codex_models():
         kept = json.loads((home / "models_cache.json").read_bytes())
         # The fraction's length varies, and Python 3.9 does not read every one.
         fetched = datetime.datetime.strptime(re.sub(r"\.[0-9]+", "", kept["fetched_at"]), "%Y-%m-%dT%H:%M:%S%z")
-        listed = {str(model["slug"]): [str(level["effort"]) for level in model["supported_reasoning_levels"]]
+        # Passed over, a damaged entry would make an older model the newest without a word.
+        if not isinstance(kept["models"], list) or not all(
+                isinstance(model[part], str) for model in kept["models"] for part in ("slug", "visibility")):
+            raise TypeError("not a list of models, each with its slug and visibility as text")
+        listed = {model["slug"]: [str(level["effort"]) for level in model["supported_reasoning_levels"]]
                   for model in kept["models"] if model["visibility"] == "list"}
     except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
         problem = f"cannot be read ({type(exc).__name__}: {exc})"
     else:
         age = datetime.datetime.now(datetime.timezone.utc) - fetched
+        # Codex leaves a list younger than its own few minutes as it is; the rest of the hour allows a short failure to refresh.
         if datetime.timedelta() <= age <= datetime.timedelta(hours=1):
             return listed
         problem = f"was last fetched {kept['fetched_at']}, not within the last hour"
@@ -318,7 +323,8 @@ def newest(family, effort, listed):
 def on_newest(rows, models):
     """A Codex reviewer's model written as letters alone is a family: its row names the newest one as the model, or
     has no start and says why. The list is read once, and only for a row that would start."""
-    families = [row for row in rows if row["engine"] == "codex" and FAMILY.fullmatch(row["model"])
+    # Without case, as macOS and Windows find the adapter's file.
+    families = [row for row in rows if row["engine"].lower() == "codex" and FAMILY.fullmatch(row["model"])
                 and row["availability"] == PRESENT]
     if families:
         try:
@@ -1351,7 +1357,7 @@ def newest_self_test(work, path):
         # What is stored, the checkout's own list as old apps read it, who builds and the file's bytes never change.
         assert value["stored"] == {"project": {"executor": "claude", "reviewers": names}, "user": {}}, value
         assert [(r["name"], r["model"], bool(r["start"])) for r in value["reviewers"]] == [
-            (entry, reviewer(entry)[1], True) for entry in names], value
+            (entry, reviewer(entry)[1], review_start(reviewer(entry)[0]) is not None) for entry in names], value
         assert value["executor"]["engine"] == "claude" and path.read_bytes() == raw
         return value["review_with"]
 
@@ -1382,6 +1388,14 @@ def newest_self_test(work, path):
     assert status(["codex", "codex/gpt-6-astra/xhigh", "codex/astra-mini", "codex/gpt6", "claude/opus/max", "grok/latest"], unread) == [
         started("codex", ""), started("codex/gpt-6-astra/xhigh", "gpt-6-astra", "xhigh"), started("codex/astra-mini", "astra-mini"),
         started("codex/gpt6", "gpt6"), started("claude/opus/max", "opus", "max", "claude"), started("grok/latest", "latest", "", "grok")]
+    # An adapter is found by its file name, so where file names have no case `Codex` starts Codex: its family is the
+    # newest model too, and its exact model stays. Where they have case, no adapter has that name.
+    rows = status(["Codex/astra/high", "Codex/gpt-6-astra/xhigh"], lambda: listed)
+    if (SHARED / "adapters/Codex.adapter.md").is_file():
+        assert rows == [started("Codex/astra/high", "gpt-6.10-astra", "high", "Codex"),
+                        started("Codex/gpt-6-astra/xhigh", "gpt-6-astra", "xhigh", "Codex")], rows
+    else:
+        assert [(row["availability"], row["start"]) for row in rows] == [("no-review-section", "")] * 2, rows
 
     # The newest does not take the pinned effort: no start, and why. Violating control: an older one takes it.
     row, = status(["codex/astra/xhigh"], lambda: listed)
@@ -1411,7 +1425,7 @@ def newest_self_test(work, path):
     built_in = '{"models":[{"slug":"gpt-99-astra","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}'
     if os.name == "nt":
         # npm's own command shim, which a Codex installed with npm has on Windows.
-        (clis / "codex.cmd").write_text("\r\n".join((
+        (clis / "codex.cmd").write_text("\n".join((
             "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
             'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"',
             "  SET PATHEXT=%PATHEXT:;.JS;=;%", ")", "",
@@ -1464,9 +1478,9 @@ echo '{built_in}'
 
     both = {"gpt-6-astra": "list", "gpt-6.3-astra": "list"}
     with mock.patch.dict(os.environ, {"CODEX_HOME": str(home), "PATH": str(clis) + os.pathsep + os.environ["PATH"]}):
-        # A hidden model is not the user's to run, however new. A time's fraction has any length, or none.
+        # A hidden model is not the user's to run, however new and whatever the word. A time's fraction has any length, or none.
         for fraction in ("", ".2", ".252", ".252153", ".252153123"):
-            assert read(kept({"gpt-7-astra": "hide", **both}, fraction=fraction)) == {"gpt-6-astra": ["high"], "gpt-6.3-astra": ["high"]}
+            assert read(kept({"gpt-7-astra": "hide", "gpt-8-astra": "soon", **both}, fraction=fraction)) == {"gpt-6-astra": ["high"], "gpt-6.3-astra": ["high"]}
         assert set(asked.read_text(encoding="utf-8").splitlines()) == {"debug models"}
         # Codex refreshes an old file before it is read. Violating control: read first, the same file is refused.
         (home / "next").write_bytes(json.dumps(kept({"gpt-6.4-astra": "list", **both})).encode())
@@ -1483,13 +1497,16 @@ echo '{built_in}'
         with mock.patch.dict(globals(), REFRESH_SECONDS=0.5):
             assert read(kept(both), "hang")
             unreadable(old, "did not finish in 0.5 seconds", told="hang")
-        # No file, and every file that is not the one Codex writes.
+        # No file, and every file that is not the one Codex writes. Violating control: the good models beside a damaged
+        # one would pass for the whole list.
         good = kept(both)
         bare = {key: value for key, value in good["models"][0].items() if key != "visibility"}
         for value in (None, b"", b"{", b"\xff", b"[]", b"null", {**good, "fetched_at": None}, {**good, "fetched_at": "today"},
                       {"models": good["models"]}, {"fetched_at": good["fetched_at"]}, {**good, "models": None},
                       {**good, "models": ["gpt-6-astra"]}, {**good, "models": [bare]},
-                      {**good, "models": [{**bare, "visibility": "list", "supported_reasoning_levels": None}]}):
+                      {**good, "models": [{**bare, "visibility": "list", "supported_reasoning_levels": None}]},
+                      {**good, "models": {}}, *({**good, "models": [*good["models"], {**good["models"][0], part: damage}]}
+                                                for part in ("slug", "visibility") for damage in (None, 7))):
             unreadable(value, "cannot be read")
         cache.unlink(missing_ok=True)
         cache.mkdir()
