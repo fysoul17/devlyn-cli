@@ -32,3 +32,5 @@ A fresh read-only run, given the requirement and the change, never the working c
 file, plus `-m <model>` and `-c 'model_reasoning_effort="<effort>"'` when pinned; a long prompt as
 `DEVLYN_CODEX_PROMPT_FILE=<file>` (outside the checkout: its transport record is written beside it) with the sole
 argument `-`. `<prompt>` is passed as one literal argument: the shell must not evaluate anything in it. The user's own configuration (hooks, connected tools) still applies.
+A pin may name the model without its version (`codex/astra`); the status then names the newest one as the model. One review
+keeps the exact model its first pass ran on for every later pass, whatever the status names by then, and its record names that model.

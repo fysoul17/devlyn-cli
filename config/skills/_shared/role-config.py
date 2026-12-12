@@ -5,6 +5,7 @@ from __future__ import annotations
 import runpy
 import argparse
 import contextlib
+import datetime
 import decimal
 import hashlib
 import io
@@ -24,6 +25,7 @@ SHARED = Path(__file__).resolve().parent
 RETIRED = ("pair_judge_priority", "roles")
 ROLES = ("executor", "reviewers")
 PARTS = ("model", "effort")
+PRESENT = "CLI-present/auth-unchecked"
 
 
 def fail(detail, reason="invalid-engine-config"):
@@ -257,7 +259,83 @@ def read_user(shared=SHARED):
         raise ValueError(str(exc) if str(path) in str(exc) else f"{exc} (in {path})") from None
 
 
-def resolve(work, default_engine, *, available=None, shared=SHARED):
+FAMILY = re.compile(r"[A-Za-z]+")
+# An app waits 20 seconds for the whole status, and ending a Codex that hangs can take 6 more.
+REFRESH_SECONDS = 10
+
+
+def codex_models():
+    """The models Codex shows its user, each exact id with the efforts it takes, from the file Codex keeps them in.
+    `codex debug models` only has Codex refresh that file: offline, signed out or with a broken file it prints the list
+    built into the CLI and exits 0 all the same, so what it answers is no evidence, and a file Codex fetched within the
+    last hour is. Without one this raises ValueError with the reason."""
+    helper = runpy.run_path(str(SHARED / "platform-support.py"))
+    try:
+        # One found through the working folder, where Windows looks first, is the repository's: a status never runs it.
+        binary = shutil.which("codex") or ""
+        if not os.path.isabs(binary):
+            raise OSError("no `codex` outside the working folder")
+        code = helper["run_process"](helper["native_argv"]([binary, "debug", "models"]), subprocess.DEVNULL,
+                                     REFRESH_SECONDS, on_timeout=None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ran = f"did not finish in {REFRESH_SECONDS} seconds" if code is None else f"exited {code}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        ran = f"could not run ({exc})"
+    try:
+        home = Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else Path.home() / ".codex"
+        kept = json.loads((home / "models_cache.json").read_bytes())
+        # The fraction's length varies, and Python 3.9 does not read every one.
+        fetched = datetime.datetime.strptime(re.sub(r"\.[0-9]+", "", kept["fetched_at"]), "%Y-%m-%dT%H:%M:%S%z")
+        listed = {str(model["slug"]): [str(level["effort"]) for level in model["supported_reasoning_levels"]]
+                  for model in kept["models"] if model["visibility"] == "list"}
+    except (OSError, RuntimeError, ValueError, LookupError, TypeError) as exc:
+        problem = f"cannot be read ({type(exc).__name__}: {exc})"
+    else:
+        age = datetime.datetime.now(datetime.timezone.utc) - fetched
+        if datetime.timedelta() <= age <= datetime.timedelta(hours=1):
+            return listed
+        problem = f"was last fetched {kept['fetched_at']}, not within the last hour"
+    raise ValueError(f"Codex's model list {problem}, after `codex debug models` {ran}: check the network and that Codex "
+                     "is signed in, then ask again, or pin an exact model")
+
+
+def newest(family, effort, listed):
+    """The exact id of the newest `gpt-<version>-<family>` in `listed`. When that one does not take `effort` no older
+    one is tried: it is not the model the pin asks for."""
+    versions = {}
+    for model in listed:
+        match = re.fullmatch(rf"gpt-([0-9]+(?:\.[0-9]+)*)-{family}", model)
+        if match:
+            versions[tuple(map(int, match[1].split(".")))] = model
+    if not versions:
+        raise ValueError(f"Codex lists no model named gpt-<version>-{family}: pin one it lists ({', '.join(listed)})")
+    model = versions[max(versions)]
+    if effort and effort not in listed[model]:
+        raise ValueError(f"the newest {family}, {model}, does not take the effort {effort}: pin one it takes "
+                         f"({', '.join(listed[model])}) or an exact model")
+    return model
+
+
+def on_newest(rows, models):
+    """A Codex reviewer's model written as letters alone is a family: its row names the newest one as the model, or
+    has no start and says why. The list is read once, and only for a row that would start."""
+    families = [row for row in rows if row["engine"] == "codex" and FAMILY.fullmatch(row["model"])
+                and row["availability"] == PRESENT]
+    if families:
+        try:
+            listed, unread = models(), None
+        except ValueError as exc:
+            listed, unread = {}, exc
+    for row in families:
+        try:
+            if unread:
+                raise unread
+            row["model"] = newest(row["model"], row["effort"], listed)
+        except ValueError as exc:
+            row.update(availability="unresolved", start="", reason=str(exc))
+    return rows
+
+
+def resolve(work, default_engine, *, available=None, models=codex_models, shared=SHARED):
     """Who builds and who reviews in the checkout at `work`: per role its own pin, else the user's for every project,
     else the invoking CLI and nobody named. An empty list is no list. Status only, never a dispatch decision; no
     reviewer is chosen that the user did not pin."""
@@ -266,7 +344,7 @@ def resolve(work, default_engine, *, available=None, shared=SHARED):
     available = available or (lambda candidate: shutil.which(candidate) is not None)
 
     def presence(candidate):
-        return "CLI-present/auth-unchecked" if available(candidate) else "CLI-unavailable"
+        return PRESENT if available(candidate) else "CLI-unavailable"
 
     def pinned(role):
         """Where a role comes from and what is stored for it there."""
@@ -312,16 +390,16 @@ def resolve(work, default_engine, *, available=None, shared=SHARED):
     offered = choices(shared)
     return {"executor": {"engine": engine, "model": model, "effort": effort, "source": origin, "availability": availability},
             "reviewers": own,
-            "review_with": [{**as_named(row), "source": review_origin} for row in review_with],
+            "review_with": on_newest([{**as_named(row), "source": review_origin} for row in review_with], models),
             "stored": {"project": {role: project[role] for role in ROLES if project.get(role)},
                        "user": {role: user[role] for role in ROLES if user.get(role)}},
             "inactive": [key for key in RETIRED if key in project], "input": source,
             "choices": offered, "takes": takes(offered, shared)}
 
 
-def select(work, default_engine, *, available=None, shared=SHARED):
+def select(work, default_engine, *, available=None, models=codex_models, shared=SHARED):
     """The executor for dispatch. A pin is a promise: an unavailable pinned engine is never substituted."""
-    result = resolve(work, default_engine, available=available, shared=shared)
+    result = resolve(work, default_engine, available=available, models=models, shared=shared)
     executor = result["executor"]
     if executor["source"] == "user":
         executor_name(result["stored"]["user"]["executor"], shared)
@@ -618,8 +696,10 @@ def self_test():
         reviewer_self_test(work, path)
         path.unlink(missing_ok=True)
         user_self_test(work, path)
+        newest_self_test(work, path)
     print("PASS role-config self-test: executor pin, retired keys inactive, fail-closed selection, atomic validated writes, "
-          "pinned reviewers listed as named, never chosen and never blocking, and the user's own file under the checkout's")
+          "pinned reviewers listed as named, never chosen and never blocking, the user's own file under the checkout's, "
+          "and a Codex model family read by its newest listed model or not at all")
     return 0
 
 
@@ -1258,6 +1338,208 @@ def user_self_test(work, path):
     assert waiting.wait(timeout=120) == 0 and loads(mine.read_bytes()) == {"executor": "codex", "reviewers": ["grok"]}
 
 
+def newest_self_test(work, path):
+    """A Codex reviewer named by its model family: the newest listed model or no start and why, and the reader of the
+    list Codex keeps, with a fake Codex on PATH and a CODEX_HOME of its own."""
+    from unittest import mock
+    user_file().unlink(missing_ok=True)
+
+    def status(names, models, dispatch=False, available=lambda engine: True):
+        raw = json.dumps({"executor": "claude", "reviewers": names}).encode()
+        path.write_bytes(raw)
+        value = (select if dispatch else resolve)(work, "claude", available=available, models=models)
+        # What is stored, the checkout's own list as old apps read it, who builds and the file's bytes never change.
+        assert value["stored"] == {"project": {"executor": "claude", "reviewers": names}, "user": {}}, value
+        assert [(r["name"], r["model"], bool(r["start"])) for r in value["reviewers"]] == [
+            (entry, reviewer(entry)[1], True) for entry in names], value
+        assert value["executor"]["engine"] == "claude" and path.read_bytes() == raw
+        return value["review_with"]
+
+    def started(name, model, effort="", engine="codex"):
+        return {"name": name, "engine": engine, "model": model, "effort": effort, "source": "engines.json",
+                "availability": "CLI-present/auth-unchecked", "start": review_start(engine)}
+
+    def unresolved(row, *said):
+        assert (row["model"], row["start"], row["availability"]) == (reviewer(row["name"])[1], "", "unresolved"), row
+        assert all(text in row["reason"] for text in said) and "\n" not in row["reason"], row
+
+    def unread():
+        raise AssertionError("the list was read")
+
+    # Newest is the highest version read as numbers. Violating controls: the first listed, the last listed and the
+    # highest as text are each another model.
+    listed = {"gpt-6.9-astra": ["high", "xhigh"], "gpt-6.10-astra": ["high", "max"], "gpt-6.2-astra": ["high"],
+              "gpt-6-astra": ["high"]}
+    assert status(["codex/astra/max"], lambda: listed) == [started("codex/astra/max", "gpt-6.10-astra", "max")]
+    assert "gpt-6.10-astra" not in (next(iter(listed)), list(listed)[-1], max(listed))
+    assert status(["codex/astra"], lambda: {"gpt-6.2-astra": [], "gpt-6-astra": []}) == [started("codex/astra", "gpt-6.2-astra")]
+    # Another family is no version of this one, however alike. Violating control: each of these ends in, starts with
+    # or contains the family's name and is newer.
+    others = dict.fromkeys(("gpt-7-astra-mini", "gpt-7-beta-astra", "gpt-7-sol", "gpt-7-astral", "my-gpt-7-astra", "gpt-astra"), ["high"])
+    assert status(["codex/astra/high", "codex/sol"], lambda: {**others, **listed}) == [
+        started("codex/astra/high", "gpt-6.10-astra", "high"), started("codex/sol", "gpt-7-sol")]
+    # An exact name, a plain engine and another engine's letters-only name read no list and print as before.
+    assert status(["codex", "codex/gpt-6-astra/xhigh", "codex/astra-mini", "codex/gpt6", "claude/opus/max", "grok/latest"], unread) == [
+        started("codex", ""), started("codex/gpt-6-astra/xhigh", "gpt-6-astra", "xhigh"), started("codex/astra-mini", "astra-mini"),
+        started("codex/gpt6", "gpt6"), started("claude/opus/max", "opus", "max", "claude"), started("grok/latest", "latest", "", "grok")]
+
+    # The newest does not take the pinned effort: no start, and why. Violating control: an older one takes it.
+    row, = status(["codex/astra/xhigh"], lambda: listed)
+    unresolved(row, "gpt-6.10-astra", "does not take the effort xhigh", "high, max")
+    assert "xhigh" in listed["gpt-6.9-astra"]
+    row, = status(["codex/nova"], lambda: listed)
+    unresolved(row, "lists no model named gpt-<version>-nova", "gpt-6.9-astra")
+    # A list that cannot be read is asked for once, leaves the other reviewers and the dispatch as they are, and is
+    # not read for a Codex that is not there.
+    for dispatch in (False, True):
+        reads = []
+        def broken():
+            reads.append(1)
+            raise ValueError("the list is gone")
+        rows = status(["codex/astra/xhigh", "grok", "codex/sol", "codex/gpt-6-astra"], broken, dispatch)
+        unresolved(rows[0], "the list is gone")
+        unresolved(rows[2], "the list is gone")
+        assert rows[1::2] == [started("grok", "", "", "grok"), started("codex/gpt-6-astra", "gpt-6-astra")] and reads == [1], rows
+        row, = status(["codex/astra"], unread, dispatch, available=lambda engine: engine == "claude")
+        assert row == {**started("codex/astra", "astra"), "availability": "CLI-unavailable"}, row
+
+    # The reader of the list Codex keeps. The fake Codex does what the real one was seen to do: it prints a list and
+    # exits 0 whether it fetched or not, and only a fetch replaces the file.
+    home, clis = work / "codex home", work / "fake codex"
+    home.mkdir(), clis.mkdir()
+    cache, asked = home / "models_cache.json", home / "asked"
+    built_in = '{"models":[{"slug":"gpt-99-astra","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}'
+    if os.name == "nt":
+        # npm's own command shim, which a Codex installed with npm has on Windows.
+        (clis / "codex.cmd").write_text("\r\n".join((
+            "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
+            'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"',
+            "  SET PATHEXT=%PATHEXT:;.JS;=;%", ")", "",
+            'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\codex.js" %*', "")), encoding="utf-8")
+        (clis / "codex.js").write_text(f"""const fs = require('fs'), told = process.env.FAKE_CODEX;
+const home = process.env.CODEX_HOME || process.env.USERPROFILE + '/.codex';
+fs.appendFileSync(home + '/asked', process.argv.slice(2).join(' ') + '\\n');
+if (told === 'hang') setTimeout(() => {{}}, 60000);
+else if (told === 'refuse') process.exitCode = 2;
+else {{
+  if (told === 'fetch') fs.copyFileSync(home + '/next', home + '/models_cache.json');
+  console.log('{built_in}');
+}}
+""", encoding="utf-8")
+    else:
+        (clis / "codex").write_text(f"""#!/bin/sh
+home="${{CODEX_HOME:-$HOME/.codex}}"
+echo "$*" >> "$home/asked"
+case "$FAKE_CODEX" in
+  hang) exec sleep 60 ;;
+  refuse) exit 2 ;;
+  fetch) cp "$home/next" "$home/models_cache.json" ;;
+esac
+echo '{built_in}'
+""", encoding="utf-8")
+        (clis / "codex").chmod(0o755)
+
+    def kept(models, hours=0.0, fraction=".252153"):
+        """The file as Codex writes it, fetched `hours` ago, with each model's visibility."""
+        then = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+        return {"fetched_at": f"{then:%Y-%m-%dT%H:%M:%S}{fraction}Z", "client_version": "0.177.3", "models": [
+            {"slug": slug, "visibility": shown, "supported_reasoning_levels": [{"effort": "high", "description": "x"}]}
+            for slug, shown in models.items()]}
+
+    def read(value, told=""):
+        """What the reader returns for a file holding `value` (None: no file) and a Codex told what to do."""
+        cache.unlink(missing_ok=True)
+        if value is not None:
+            cache.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+        with mock.patch.dict(os.environ, {"FAKE_CODEX": told}):
+            return codex_models()
+
+    def unreadable(value, *said, told=""):
+        try:
+            answer = read(value, told)
+        except ValueError as exc:
+            assert all(text in str(exc) for text in said) and str(exc).endswith("or pin an exact model"), exc
+        else:
+            raise AssertionError(f"accepted {value!r}: {answer}")
+
+    both = {"gpt-6-astra": "list", "gpt-6.3-astra": "list"}
+    with mock.patch.dict(os.environ, {"CODEX_HOME": str(home), "PATH": str(clis) + os.pathsep + os.environ["PATH"]}):
+        # A hidden model is not the user's to run, however new. A time's fraction has any length, or none.
+        for fraction in ("", ".2", ".252", ".252153", ".252153123"):
+            assert read(kept({"gpt-7-astra": "hide", **both}, fraction=fraction)) == {"gpt-6-astra": ["high"], "gpt-6.3-astra": ["high"]}
+        assert set(asked.read_text(encoding="utf-8").splitlines()) == {"debug models"}
+        # Codex refreshes an old file before it is read. Violating control: read first, the same file is refused.
+        (home / "next").write_bytes(json.dumps(kept({"gpt-6.4-astra": "list", **both})).encode())
+        assert "gpt-6.4-astra" in read(kept(both, 2), "fetch")
+        # A Codex that exits 0 and leaves an old file proves nothing. Violating controls: its exit code would pass the
+        # old file, its output the list built into it.
+        old = kept(both, 2)
+        unreadable(old, f"last fetched {old['fetched_at']}, not within the last hour", "exited 0")
+        unreadable(kept(both, -2), "not within the last hour")
+        assert read(kept(both, 0.9))
+        # An older Codex without the command, or one that hangs, still has a good file when that is fresh.
+        assert read(kept(both), "refuse")
+        unreadable(old, "exited 2", told="refuse")
+        with mock.patch.dict(globals(), REFRESH_SECONDS=0.5):
+            assert read(kept(both), "hang")
+            unreadable(old, "did not finish in 0.5 seconds", told="hang")
+        # No file, and every file that is not the one Codex writes.
+        good = kept(both)
+        bare = {key: value for key, value in good["models"][0].items() if key != "visibility"}
+        for value in (None, b"", b"{", b"\xff", b"[]", b"null", {**good, "fetched_at": None}, {**good, "fetched_at": "today"},
+                      {"models": good["models"]}, {"fetched_at": good["fetched_at"]}, {**good, "models": None},
+                      {**good, "models": ["gpt-6-astra"]}, {**good, "models": [bare]},
+                      {**good, "models": [{**bare, "visibility": "list", "supported_reasoning_levels": None}]}):
+            unreadable(value, "cannot be read")
+        cache.unlink(missing_ok=True)
+        cache.mkdir()
+        try:
+            codex_models()
+        except ValueError as exc:
+            assert "cannot be read" in str(exc), exc
+        else:
+            raise AssertionError("a folder was read")
+        cache.rmdir()
+        # Without CODEX_HOME the file is the home folder's, and without a home folder either there is none.
+        own = Path.home() / ".codex"
+        own.mkdir()
+        (own / "models_cache.json").write_bytes(json.dumps(kept({"gpt-5-astra": "list"})).encode())
+        with mock.patch.dict(os.environ):
+            del os.environ["CODEX_HOME"]
+            assert list(codex_models()) == ["gpt-5-astra"]
+            with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
+                try:
+                    codex_models()
+                except ValueError as exc:
+                    assert "cannot be read (RuntimeError: no home)" in str(exc), exc
+                else:
+                    raise AssertionError("a list was read without a home folder")
+
+        # The command: one JSON line whatever Codex prints, the list read once also for a change, which a list that
+        # cannot be read never stops. Violating control: read for the check before the change too, it is read twice.
+        def command(*args, cwd=work, **env):
+            proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--workdir", str(work), *args], cwd=cwd,
+                                  capture_output=True, text=True, encoding="utf-8", env={**os.environ, **env})
+            assert proc.returncode == 0 and len(proc.stdout.splitlines()) == 1, (proc.returncode, proc.stdout, proc.stderr)
+            return loads(proc.stdout.encode())["review_with"]
+
+        for value, model in ((good, "gpt-6.3-astra"), (old, "astra")):
+            cache.write_bytes(json.dumps(value).encode())
+            path.write_bytes(b'{"reviewers":["codex/astra"]}')
+            for args in (("--set-reviewers", "codex/astra/high"), (), ("--select",)):
+                asked.unlink()
+                row, = command(*args)
+                assert row["model"] == model and loads(path.read_bytes()) == {"reviewers": ["codex/astra/high"]}, row
+                assert asked.read_text(encoding="utf-8").splitlines() == ["debug models"], args
+        unresolved(row, "not within the last hour")
+        # A `codex` the working folder supplies is its repository's and is never run. Violating control: it is the
+        # one the search finds, so run as found it would be asked.
+        asked.unlink()
+        row, = command(cwd=clis, PATH=os.curdir + os.pathsep + os.environ["PATH"])
+        unresolved(row, "could not run (no `codex` outside the working folder)")
+        assert not asked.exists()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
@@ -1287,7 +1569,8 @@ def main():
             return self_test()
         if any(changes):
             # Both files are read and checked before any byte changes: a save is never reported as refused afterwards.
-            resolve(args.workdir, args.default_engine)
+            # Codex's model list is read for the status printed below alone.
+            resolve(args.workdir, args.default_engine, models=dict)
         if args.set_executor is not None or args.clear:
             edit(args.workdir, args.set_executor, user=args.user)
         elif args.clear_executor:
