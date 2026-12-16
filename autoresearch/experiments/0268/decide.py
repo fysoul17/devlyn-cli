@@ -1,7 +1,8 @@
 """DESIGN's labels and predictions from the graded cells: decide.py RUNTIME. Never dispatches models.
 
-Reads each cell's verdict.json and grade.json and <root>/reviews.json ({"<cell>": true | false}: a session other than
-the owner reviewed the change; P4 is Not decided without it); writes results/decision.json and decision.txt. A cell
+Reads each cell's verdict.json and grade.json and what the lead judged by reading, <root>/labels.json: "reviews"
+{"<D cell>": true | false}, a session other than the owner reviewed the change (P4), and "coupling" {"<H feature cell>":
+true | false}, hehehe recorded an actual coupling score (P6); writes results/decision.json and decision.txt. A cell
 without a graded, proved verdict is missing: a label or count is decided only when every completion agrees. A lower
 bound on input ("at least") feeds D's and H's cost ratio, a larger value only strengthening it, and leaves A Not decided.
 """
@@ -113,7 +114,7 @@ def gap(table, arm):
 
 def defects(cell):
     """DESIGN "Defect shown in run N": the same public command, hidden row, witness or probe failing twice on the run's
-    final tree (both readings of the checks, both passes of a witness, both attempts of a probe)."""
+    final tree (both readings of the checks, both passes of a witness, both attempts of a probe, each its own way)."""
     verdict, grade = cell['verdict'], cell['grade']
     if verdict is None or 'rows' not in grade or 'final' not in grade:
         return None
@@ -124,10 +125,10 @@ def defects(cell):
 
 
 def candidates(table, arm):
-    """DESIGN "Candidate to take out": each class other than work with at least 10% of the run's input at the median of
+    """DESIGN "Candidate to take out": each class but work and mixed with at least 10% of the run's input at the median of
     the arm's six runs, present in at least four; for H also on its four feature runs alone, present in at least three."""
     runs, found = pick(table, arm), {}
-    for name in sorted({k for c in runs if c['shares'] for k in c['shares']} - {'work'}):
+    for name in sorted({k for c in runs if c['shares'] for k in c['shares']} - {'work', 'mixed'}):
         share = lambda classes, name=name: classes.get(name, 0.0)
         rules = [shared(runs, share, 0.10, 4)] + ([shared(pick(table, arm, FEATURES), share, 0.10, 3)] if arm == 'H' else [])
         found[name] = dict(label='Candidate to take out' if True in rules else NOT if NOT in rules else 'no',
@@ -146,18 +147,18 @@ def within(entry, low, high=float('inf')):
     return False if ratio > high else True if ratio >= low and high == float('inf') else NOT
 
 
-def predictions(table, labels, reviews):
+def predictions(table, labels, judged):
     measured = lambda c, value: value if c['verdict'] else None
     html = lambda c: measured(c, c['grade'].get('final', {}).get('malformed-json', {}).get('result', 'unresolved'))
     return dict(
         P1={arm: bounds(lambda n: n >= 5, [c['checks'] for c in pick(table, arm)]) for arm in ('A', 'D', 'H')},
         P2=within(labels['H cost'], 2.5), P3=within(labels['D cost'], 2.0, 4.0),
-        P4=bounds(lambda n: 1 <= n <= 3, [measured(c, (reviews or {}).get(c['name'])) for c in pick(table, 'D')]),
+        P4=bounds(lambda n: 1 <= n <= 3, [measured(c, judged.get('reviews', {}).get(c['name'])) for c in pick(table, 'D')]),
         P5=bounds(lambda n: n >= 3, [None if html(c) in (None, 'unresolved') else html(c) == 'html_400'
                                      for arm in ('A', 'D', 'H') for c in pick(table, arm, FEATURES)]),
-        P6=bounds(lambda n: n >= 3, [measured(c, c['grade'].get('coupling')) for c in pick(table, 'H', FEATURES)]),
-        P7=shared(pick(table, 'H', FEATURES), lambda classes: sum(classes.get(k, 0.0) for k in P7), 0.25),
-        P8=shared(pick(table, 'D'), lambda classes: classes.get('devlyn', 0.0), 0.15))
+        P6=bounds(lambda n: n >= 3, [measured(c, judged.get('coupling', {}).get(c['name'])) for c in pick(table, 'H', FEATURES)]),
+        P7=shared(pick(table, 'H', FEATURES), lambda classes: sum(classes.get(k, 0.0) for k in P7), 0.15),
+        P8=shared(pick(table, 'D'), lambda classes: classes.get('devlyn', 0.0), 0.10))
 
 
 def decide(runtime, cells_path):
@@ -169,7 +170,7 @@ def decide(runtime, cells_path):
         outside_scope=c['verdict']['checks']['scope_violations'] if c['verdict'] else None,
         why=None if c['verdict'] else 'no verdict' if not c['record'] else
         'treatment not proved' if c['record']['status'] == 'GRADED' else c['record']['status']) for c in table}
-    return dict(runs=runs, labels=labels, predictions=predictions(table, labels, read(Path(runtime['output']).parent / 'reviews.json')),
+    return dict(runs=runs, labels=labels, predictions=predictions(table, labels, read(Path(runtime['output']).parent / 'labels.json') or {}),
                 undecidable=UNDECIDABLE)
 
 
@@ -182,7 +183,7 @@ def text(result):
                 f'seconds {run["seconds"]:.0f} calls {usage["calls"]}') if usage else 'no usage'
         lines.append(f'{name}: {cost} | ' + (f'{shares or "no breakdown"} | defects {run["defects"]} | outside scope '
                                              f'{run["outside_scope"]}' if run['measured'] else f'not measured: {run["why"]}'))
-        lines += [f'  fault: {f["reason"]} account={f["account"]} usage={f["usage"]}' for f in run['faults']]
+        lines += [f'  fault: {f["reason"]} account={f["account"]} seconds={f["seconds"] and round(f["seconds"])} usage={f["usage"]}' for f in run['faults']]
     lines.append('== labels')
     for key, entry in result['labels'].items():
         if key.endswith('candidates'):

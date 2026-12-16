@@ -7,22 +7,9 @@ import json
 import re
 import struct
 
-# DESIGN "Where the input went": an owner call takes the class of the first row, of its arm, that matches what it ran
-# (each tool call's invocation: a code cell's source, a command, a patch, spawn arguments). '{skill}' is the hehehe
-# 0.4.0 skill named, however its folder is reached. An injected content part is loaded text of its class.
-SKILLS = ('architecture-metrics|backend-architecture|browser-validate|clean|design-system|design-ui|doctor|'
-          'experience-memory|feature-spec|frontend-architecture|full-resolve|hehehe|ideate|implement-ui|'
-          'maintain-codebase|observability|pr-loop|preflight|repository-knowledge|resolve|resume|review|'
-          'subagent-resolve|update-docs')
-CLASSES = (
-    ('D', 'devlyn', re.compile(r'\.devlyn/|DEVLYN_|plugins/cache/devlyn')),
-    ('H', '{skill}', re.compile(rf'(?<![\w-])(?P<skill>{SKILLS})/(SKILL\.md|agents|references|scripts)\b')),
-    ('H', 'run records', re.compile(r'\.hehehe/')),
-    ('ADH', 'delivery', re.compile(r'\bgit\s+(commit|push|merge|rebase|worktree|switch\s+-c|checkout\s+-b)\b|\bgh\s+pr\b')),
-)
+# An injected content part (DESIGN "Where the input went") is loaded text of its class: devlyn's, or the skill named
 INJECTED = (('devlyn', re.compile(r'The following Devlyn instructions')),
             ('{skill}', re.compile(r'<skill>\s*<name>hehehe:(?P<skill>[\w-]+)</name>')))
-NAMED = re.compile(r'devlyn|hehehe', re.I)
 UNREADABLE = (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error, zstd.ZstdError)
 
 
@@ -74,11 +61,11 @@ def bundle(folder):
     if manifest.get('schema_version') != 3:
         raise ValueError(f'schema {manifest.get("schema_version")}')
     rows, cut = [], False
-    for line in (folder / manifest['raw_event_log']).read_text().splitlines():
+    for line in (folder / manifest['raw_event_log']).read_bytes().splitlines():
         try:
             rows.append(json.loads(line))
-        except ValueError:
-            cut = True  # a line the watchdog cut: what follows it is not trusted
+        except ValueError:  # a line the watchdog cut, inside a character too: what follows it is not trusted
+            cut = True
             break
     if not rows:
         raise ValueError('no events')
@@ -103,7 +90,7 @@ def bundle(folder):
 def session(folder):
     """One bundle's threads, calls, error events and gaps (see read())."""
     rows, payload, cut, lost = bundle(folder)
-    threads, calls, errors, turns, cells, ran, spawns = {}, {}, [], {}, {}, {}, {}
+    threads, calls, errors, turns, cells, ran = {}, {}, [], {}, {}, {}
     for row in rows:
         p, kind = row['payload'], row['payload']['type']
         if kind == 'thread_started':
@@ -111,7 +98,7 @@ def session(folder):
             source = meta.get('session_source') if isinstance(meta.get('session_source'), dict) else {}
             spawn = (source.get('subagent') or {}).get('thread_spawn') or {}
             threads[p['thread_id']] = dict(bundle=folder.name, parent=spawn.get('parent_thread_id'), task=meta.get('task_name'),
-                                           prompt=None, answer=None, spawn=None, injected={})
+                                           prompt=None, answer=None, injected={})
         elif kind == 'codex_turn_started':
             turns[p['codex_turn_id']] = p['thread_id']
         elif kind == 'inference_started':
@@ -155,29 +142,20 @@ def session(folder):
         elif kind == 'tool_call_started':
             invocation = payload(p['invocation_payload']) or {}  # a code cell (exec): its source, then each tool call
             body = invocation.get('payload') or {}
-            said = str(body.get('input') or body.get('arguments') or '')
             parent = p.get('model_visible_call_id') or cells.get((row.get('thread_id'), (p.get('requester') or {}).get('runtime_cell_id')))
-            ran.setdefault(parent, []).append(f'{invocation.get("tool_name")}: {said}')
-            if invocation.get('tool_name') == 'spawn_agent':
-                try:
-                    arguments = json.loads(said)
-                except ValueError:
-                    arguments = dict(unparsed=said)
-                spawns.setdefault(arguments.get('task_name'), []).append(arguments)
+            ran.setdefault(parent, []).append([invocation.get('tool_name'), str(body.get('input') or body.get('arguments') or '')])
     for call in calls.values():
         call['ran'] = [said for cid in call['issued'] for said in ran.get(cid, ())]
-    for thread in threads.values():
-        thread['spawn'] = (spawns.get(thread['task']) or [None]).pop(0)
     parts = ['its event log'] * cut + [f'{len(lost)} payloads'] * bool(lost)
     gaps = [f'trace {folder.name} cut: {" and ".join(parts)} lost'] if parts else []
     return threads, list(calls.values()), errors, gaps
 
 
 def read(out):
-    """Every bundle under cell/trace. threads: bundle, parent, task, first prompt, final answer, spawn arguments,
-    injected texts by class. calls, in request order: thread, model, effort, response and previous response ids,
-    input, output, failure, the call ids it issued, what they ran, and the tool outputs and injected texts its request
-    carried, with their characters. gaps: what leaves the usage a lower bound."""
+    """Every bundle under cell/trace. threads: bundle, parent, task, first prompt, final answer, injected texts by
+    class. calls, in request order: thread, model, effort, response and previous response ids, input, output, failure,
+    the call ids it issued, what they ran ([tool, input]), and the tool outputs and injected texts its request carried,
+    with their characters. gaps: what leaves the usage a lower bound."""
     found = dict(threads={}, calls=[], errors=[], gaps=[])
     for folder in sorted((out / 'cell/trace').glob('trace-*')):
         try:
@@ -211,17 +189,16 @@ def failures(out, trace):
         json.dumps(e) for e in stream(out) if e.get('type') in ('error', 'turn.failed')]
 
 
-def breakdown(trace, owner, arm):
-    """DESIGN "Where the input went". In each owner call, the tool outputs and injected texts its request chain carries
-    (a compaction starts a new chain) belong to their class at four characters a token, scaled down together where
-    they exceed the call's input; the rest goes to the call's own class. unmatched: what an owner call ran that names
-    devlyn or hehehe without matching a row of CLASSES."""
-    mine, rows = [c for c in trace['calls'] if c['thread'] == owner], [(n, p) for arms, n, p in CLASSES if arm in arms]
-    classes, unmatched = [], []
-    for call in mine:
-        hit = next(((name, match) for name, pattern in rows for said in call['ran'] if (match := pattern.search(said))), None)
-        unmatched += [said for said in call['ran'] if NAMED.search(said) and not any(p.search(said) for _, p in rows)]
-        classes.append('work' if hit is None else hit[1]['skill'] if hit[0] == '{skill}' else hit[0])
+def breakdown(trace, owner, arm, labels):
+    """DESIGN "Where the input went". The class of the owner's call n (counted from 1): work in A or when it called no
+    tool (a final answer), else labels[str(n)], given by the lead; a D or H call without one leaves no breakdown (None).
+    In each owner call, the tool outputs and injected texts its request chain carries (a compaction starts a new chain)
+    belong to their class at four characters a token, scaled down together where they exceed the call's input; the
+    rest goes to the call's own class."""
+    mine = [c for c in trace['calls'] if c['thread'] == owner]
+    classes = ['work' if arm == 'A' or not c['issued'] else labels.get(str(n)) for n, c in enumerate(mine, 1)]
+    if None in classes:
+        return None
     issuer = {cid: kind for call, kind in zip(mine, classes) for cid in call['issued']}
     context, found = {}, Counter()
     for call, kind in zip(mine, classes):
@@ -242,7 +219,7 @@ def breakdown(trace, owner, arm):
     found['other sessions'] += sum(c['input'] or 0 for c in trace['calls'] if c['thread'] != owner)
     counted = sum(c['input'] or 0 for c in trace['calls'])
     assert sum(found.values()) == counted, (dict(found), counted)
-    return dict(classes={k: v for k, v in found.items() if v}, input=counted, unmatched=unmatched)
+    return dict(classes={k: v for k, v in found.items() if v}, input=counted)
 
 
 def skill_body(home, skill):

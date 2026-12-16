@@ -235,10 +235,11 @@ def write(path, record):
 
 
 def archive(out, why):
-    """The one place a fault attempt goes: whole, as <cell>.fault-<n>, with fault.json (reason, account, usage)."""
+    """The one place a fault attempt goes: whole, as <cell>.fault-<n>, with fault.json (reason, account, seconds, usage)."""
     usage = records.usage(records.read(out), records.owner_id(out)) if (out / 'run').is_dir() else None
+    seconds = json.loads((out / 'run/result.json').read_text())['seconds'] if (out / 'run/result.json').is_file() else None
     out.mkdir(mode=0o700, exist_ok=True)  # stopped before its folder was made: the record alone
-    (out / 'fault.json').write_text(json.dumps(dict(reason=why[0], account=why[1], usage=usage), indent=2))
+    (out / 'fault.json').write_text(json.dumps(dict(reason=why[0], account=why[1], seconds=seconds, usage=usage), indent=2))
     out.rename(out.with_name(f'{out.name}.fault-{len(list(out.parent.glob(out.name + ".fault-*"))) + 1}'))
 
 
