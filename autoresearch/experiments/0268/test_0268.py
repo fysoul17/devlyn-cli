@@ -515,11 +515,10 @@ def test_predictions_with_lower_bounds_reviews_and_missing_values():
     assert decide.within(dict(geomean=4.1, at_least=['x']), 2.0, 4.0) is False
     assert decide.within(dict(geomean=3.0, at_least=['x']), 2.0, 4.0) == decide.NOT
     assert decide.within(dict(geomean=3.0, at_least=[]), 2.0, 4.0) is True and decide.within(dict(missing=['x']), 2.0) == decide.NOT
-    html = lambda c: dict(final={'malformed-json': {'result': 'html_400' if c['name'].endswith('0') else 'json_error_400'}})
-    runs = [measured(f'{a}{t}{i}', t, a, grade=html(dict(name=f'{i}'))) for a in ('A', 'D', 'H') for t in decide.TASKS for i in range(2)]
+    runs = [measured(f'{a}{t}{i}', t, a) for a in ('A', 'D', 'H') for t in decide.TASKS for i in range(2)]
     labels = {'H cost': dict(missing=['x']), 'D cost': dict(missing=['x'])}
     found = decide.predictions(runs, labels, {})
-    assert (found['P4'], found['P5'], found['P6'], found['P1']) == (decide.NOT, True, decide.NOT, dict(A=True, D=True, H=True))
+    assert (found['P4'], found['P6'], found['P1'], 'P5' in found) == (decide.NOT, decide.NOT, dict(A=True, D=True, H=True), False)
     judged = dict(reviews={c['name']: c['task'] == 'D4' for c in runs if c['arm'] == 'D'},
                   coupling={c['name']: c['name'] != 'HF110' for c in runs if c['arm'] == 'H'})
     assert (decide.predictions(runs, labels, judged)['P4'], decide.predictions(runs, labels, judged)['P6']) == (True, True)

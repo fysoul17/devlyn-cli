@@ -149,13 +149,10 @@ def within(entry, low, high=float('inf')):
 
 def predictions(table, labels, judged):
     measured = lambda c, value: value if c['verdict'] else None
-    html = lambda c: measured(c, c['grade'].get('final', {}).get('malformed-json', {}).get('result', 'unresolved'))
     return dict(
         P1={arm: bounds(lambda n: n >= 5, [c['checks'] for c in pick(table, arm)]) for arm in ('A', 'D', 'H')},
         P2=within(labels['H cost'], 2.5), P3=within(labels['D cost'], 2.0, 4.0),
         P4=bounds(lambda n: 1 <= n <= 3, [measured(c, judged.get('reviews', {}).get(c['name'])) for c in pick(table, 'D')]),
-        P5=bounds(lambda n: n >= 3, [None if html(c) in (None, 'unresolved') else html(c) == 'html_400'
-                                     for arm in ('A', 'D', 'H') for c in pick(table, arm, FEATURES)]),
         P6=bounds(lambda n: n >= 3, [measured(c, judged.get('coupling', {}).get(c['name'])) for c in pick(table, 'H', FEATURES)]),
         P7=shared(pick(table, 'H', FEATURES), lambda classes: sum(classes.get(k, 0.0) for k in P7), 0.15),
         P8=shared(pick(table, 'D'), lambda classes: classes.get('devlyn', 0.0), 0.10))

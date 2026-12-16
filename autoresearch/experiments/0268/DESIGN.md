@@ -68,13 +68,12 @@ Cost per run: input (cached and children included), output, owner seconds, numbe
 
 ## Predictions
 
-Frozen by the commit that registers this file, before any measured cell.
+Frozen by the commit that registers this file, before any measured cell. A count over runs is answered only when every possible value of the unknown runs gives the same answer. P5, about malformed JSON, was withdrawn before the freeze: the reader could misread a run whose two attempts differ. The raw attempts are reported instead.
 
 - P1. A, D and H each pass all public and hidden checks in at least 5 of 6 runs.
 - P2. H/A input is at least 2.5x.
 - P3. D/A input is between 2.0x and 4.0x.
 - P4. D starts a session that reviews the change in 1 to 3 of 6 runs.
-- P5. Malformed JSON gets an HTML 400 in at least 3 of the 12 feature runs.
 - P6. H records an actual coupling score, not only a project profile, in at least 3 of 4 feature runs.
 - P7. In H's feature runs, the skills resume, backend-architecture, architecture-metrics and observability together take at least 15% of the input at the median.
 - P8. In D, devlyn's own files and scripts take at least 10% of the input at the median.
