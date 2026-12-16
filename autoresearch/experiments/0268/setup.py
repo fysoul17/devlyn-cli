@@ -2,7 +2,7 @@
 
 Idempotent; refuses what differs from its pin. The sources, the D4 issue snapshot, prettier and ruff are copied from the
 0267 archive and checked against their pins; control/ holds 0267's public tools and oracle and packages D (devlyn-cli
-4.3.38), H (harness-hehehe 0.4.0) and HL (lean.py of H). --codex-auth is checked by its metadata only, never read.
+4.3.38) and H (harness-hehehe 0.4.0). --codex-auth is checked by its metadata only, never read.
 """
 import argparse
 import base64
@@ -18,7 +18,7 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 ARCHIVE = Path.home() / '.local/share/nx01/archive/reports-0267/inputs'
-IMAGE, VERSIONS = 'devlyn-0268', ['2.1.348 (Claude Code)', 'codex-cli 0.177.3']
+IMAGE, VERSION = 'devlyn-0268', 'codex-cli 0.177.3'
 PACKAGES = {  # arm: (npm tarball, integrity)
     'D': ('https://registry.npmjs.org/devlyn-cli/-/devlyn-cli-4.3.38.tgz',
           'sha512-NcdGIItKli62ypogcagUk+9kIU4lLOGgKLnrvs9flb5G2W1CnG0xsd3PxosGZ0n9YiUsNbDPp5M7PRPVjKQfsw=='),
@@ -35,7 +35,6 @@ def load(name, path):
 
 prior = load('setup0267', HERE.parent / '0267/setup_runtime.py')
 prior.FOLDERS = {'sources': None, 'cache': None, 'scratch': 0o700, 'output': 0o700}
-lean = load('lean0268', HERE / 'lean.py')
 Refused, say, sh, sha256, control = prior.Refused, prior.say, prior.sh, prior.sha256, prior.control
 
 
@@ -67,7 +66,7 @@ def tarball(root, arm):
 def control_tree(root):
     out, record_path = root / 'control', root / 'control.manifest.json'
     pins = {arm: dict(url=url, integrity=integrity, sha256=sha256(tarball(root, arm).read_bytes()))
-            for arm, (url, integrity) in PACKAGES.items()} | {'HL': dict(lean_py=sha256((HERE / 'lean.py').read_bytes()))}
+            for arm, (url, integrity) in PACKAGES.items()}
     if not out.exists():
         control.ARMS = ()  # 0267's public tools and oracle; no package B
         try:
@@ -75,7 +74,6 @@ def control_tree(root):
             for arm in PACKAGES:
                 with tarfile.open(tarball(root, arm)) as archive:
                     archive.extractall(out / 'packages' / arm, filter='data')
-            lean.lean(out / 'packages/H/package', out / 'packages/HL/package')
         except BaseException:
             shutil.rmtree(out, ignore_errors=True)
             raise
@@ -84,7 +82,7 @@ def control_tree(root):
     record = json.loads(record_path.read_text())
     if record['packages'] != pins or any(control.manifest(out / n) != m for n, m in record['manifests'].items()):
         raise Refused(f'{out} or its packages differ from {record_path.name}')
-    say('control', f'public, oracle and packages D H HL match {record_path.name} ({sha256(record_path.read_bytes())})')
+    say('control', f'public, oracle and packages D H match {record_path.name} ({sha256(record_path.read_bytes())})')
 
 
 def image(root):
@@ -93,10 +91,10 @@ def image(root):
     if found() is None:
         sh('bash', str(HERE / 'build.sh'), str(root / 'cache/image'), str(root / 'sources'), stream=True)
     identity = found()
-    versions = sh('docker', 'run', '--rm', '--network', 'none', str(identity), 'sh', '-c', 'claude --version; codex --version')
-    if versions.splitlines() != VERSIONS:
-        raise Refused(f'{IMAGE} {identity} reports {versions.splitlines()}, expected {VERSIONS}')
-    say('image', f'{identity}: {", ".join(VERSIONS)}')
+    version = sh('docker', 'run', '--rm', '--network', 'none', str(identity), 'codex', '--version')
+    if version != VERSION:
+        raise Refused(f'{IMAGE} {identity} reports {version}, expected {VERSION}')
+    say('image', f'{identity}: {VERSION}')
     return identity
 
 

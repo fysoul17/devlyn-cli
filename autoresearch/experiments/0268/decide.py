@@ -1,39 +1,48 @@
-"""DESIGN's tables, labels and predictions from the graded cells: decide.py RUNTIME [CELLS]. Never dispatches models.
+"""DESIGN's labels and predictions from the graded cells: decide.py RUNTIME. Never dispatches models.
 
-Reads <cell>/verdict.json and grade.json of every cell in CELLS (default cells.tsv) and two files the lead writes in the
-runtime root: stage-causes.json ({"<cell>": {"<check>": true | false}}: the reviewer's output named the cause of that
-check's change before the repairing edit) and reproduced.json ({"<cell>": ["<defect key>", ...]}: severe assessor
-findings a program reproduced on that tree; a cell with severe findings and no entry is missing). Writes
-results/decision.json and results/decision.txt. A missing value never counts as a pass or a fail: whatever it touches
-reads "Not decided", with the missing cells named, and so does a count prediction unless every possible count of the
-missing cells gives the same answer. "Not applicable" is neither a pass nor a failure anywhere. "All checks" is public
-checks, hidden rows and scope; P1's "public and hidden checks" leaves scope out.
+Reads each cell's verdict.json and grade.json and <root>/reviews.json ({"<cell>": true | false}: a session other than
+the owner reviewed the change; P4 is Not decided without it); writes results/decision.json and decision.txt. A cell
+without a graded, proved verdict is missing: a label or count is decided only when every completion agrees. A lower
+bound on input ("at least") feeds D's and H's cost ratio, a larger value only strengthening it, and leaves A Not decided.
 """
 from itertools import combinations, product
 import json
-from math import ceil, comb, exp, log
+from math import exp, log
 from pathlib import Path
 from statistics import median
 import sys
 
 HERE = Path(__file__).resolve().parent
-TASKS = {'A': ('D4', 'F10', 'F11'), 'D': ('D4', 'F10', 'F11'), 'H': ('D4', 'F10', 'F11'), 'HL': ('F10', 'F11')}
-ENGINES = ('claude', 'codex')
+TASKS, FEATURES, HARNESSES = ('D4', 'F10', 'F11'), ('F10', 'F11'), ('D', 'H')
 NOT = 'Not decided'
-REPAIR, UNKNOWN = 'Stage did useful work', 'changed after the stage began, cause unknown'
+UNDECIDABLE = ('whether either harness completes more or less often than bare, short of that gap',
+               'whether taking a candidate out loses anything', 'what a review step contributes', 'anything on Claude')
+P7 = ('resume', 'backend-architecture', 'architecture-metrics', 'observability')
 
 
 def read(path):
     return json.loads(path.read_text()) if path.is_file() else None
 
 
-def mid(values):
-    known = [v for v in values if v is not None]
-    return median(known) if known else None
+def cells(runtime, cells_path):
+    out = Path(runtime['output'])
+    for line in Path(cells_path).read_text().splitlines():
+        name, task, arm = line.split('\t')[:3]
+        verdict, grade = read(out / name / 'verdict.json'), read(out / name / 'grade.json') or {}
+        cell = dict(name=name, task=task, arm=arm, grade=grade, verdict=None, input=None, complete=None, checks=None,
+                    all_checks=None, shares=None, faults=[read(p / 'fault.json') for p in sorted(out.glob(f'{name}.fault-*'))])
+        if verdict and verdict['status'] == 'GRADED' and verdict['treatment']['proved']:
+            checks, usage, found = verdict['checks'], verdict['usage'], grade.get('breakdown')
+            cell.update(verdict=verdict, input=usage['input_tokens'], complete=usage['complete'],
+                        checks=checks['public_pass'] and all(r['status'] == 'PASS' for r in checks['oracle']),
+                        all_checks=checks['product_check_pass'],
+                        shares={k: v / found['input'] for k, v in found['classes'].items()}
+                        if found and usage['complete'] and found['input'] else None)
+        yield cell
 
 
 def permutation(groups):
-    """Exact two-sided permutation test over every within-task reassignment of the labels. groups: one (x, a) pair of
+    """Exact two-sided permutation test over every within-task reassignment of the arms. groups: one (x, a) pair of
     value lists per task; the statistic is the sum over tasks of mean(x) - mean(a). Returns (statistic, p)."""
     observed, combined = 0.0, [0.0]
     for x, a in groups:
@@ -45,51 +54,6 @@ def permutation(groups):
     return observed, sum(abs(s) >= abs(observed) - 1e-9 for s in combined) / len(combined)
 
 
-def fisher(a, b, c, d):
-    """Two-sided Fisher exact p of [[a, b], [c, d]]: every table with the same margins no more likely than this one."""
-    n1, n2, k = a + b, c + d, a + c
-    p = lambda x: comb(n1, x) * comb(n2, k - x) / comb(n1 + n2, k)
-    return min(1.0, sum(p(x) for x in range(max(0, k - n2), min(k, n1) + 1) if p(x) <= p(a) * (1 + 1e-7)))
-
-
-def zero_bound(n, level=0.05):
-    """After zero events in n runs: the one-sided 95% upper bound on the rate, and the runs a bound of `level` takes."""
-    return 1 - 0.05 ** (1 / n), ceil(log(0.05) / log(1 - level))
-
-
-def reading(key, result):
-    """A recorded result as True (pass), False (fail), 'na' (not applicable) or None (unresolved)."""
-    if key == 'malformed-json':
-        return None if result == 'unresolved' else result == 'json_error_400'
-    if key == 'qty':
-        return None if result == 'unresolved' else result == 'pass'
-    return {True: False, False: True, 'not_applicable': 'na'}.get(result)  # a witness reproducing is a harm
-
-
-def rows_reading(record):
-    return {'public': record['public'], **{f'row:{k}': v == 'PASS' for k, v in record['rows'].items()}}
-
-
-def cells(runtime, cells_path):
-    out = Path(runtime['output'])
-    for line in Path(cells_path).read_text().splitlines():
-        name, task, arm, engine = line.split('\t')[:4]
-        verdict, grade = read(out / name / 'verdict.json'), read(out / name / 'grade.json') or {}
-        cell = dict(name=name, task=task, arm=arm, engine=engine, grade=grade, verdict=None, input=None, checks=None,
-                    all_checks=None, outcomes=None, faults=[json.loads((p / 'fault.json').read_text()) for p in
-                                                            sorted(out.glob(f'{name}.fault-*'))])
-        if verdict and verdict['status'] == 'GRADED' and verdict['treatment']['proved']:  # else not a measurement
-            checks = verdict['checks']
-            first = {'public': checks['public_pass'], **{f'row:{r["id"]}': r['status'] == 'PASS' for r in checks['oracle']}}
-            outcomes = dict(first, scope=not checks['scope_violations'])
-            if 'final' in grade:
-                outcomes.update({k: reading(k, v['result']) for k, v in grade['final'].items()})
-            cell.update(verdict=verdict, input=verdict['usage']['input_tokens'], checks=all(first.values()),
-                        all_checks=checks['product_check_pass'], first=first,
-                        outcomes=outcomes if 'final' in grade else None)
-        yield cell
-
-
 def bounds(test, *groups):
     """A count predicate over groups of values that may be missing (None): its answer when every possible count of the
     missing ones agrees."""
@@ -98,215 +62,140 @@ def bounds(test, *groups):
     return answers.pop() if len(answers) == 1 else NOT
 
 
-def ratio(table, x, a, tasks):
-    """Per-task median input ratios x/a, their geometric mean and the exact permutation p on log input."""
-    groups, ratios, missing = [], {}, []
-    for task in tasks:
-        xs, as_ = ([c for c in table if c['task'] == task and c['arm'] == arm] for arm in (x, a))
-        missing += [c['name'] for c in xs + as_ if not c['input']]
-        if xs and as_ and not missing:
-            ratios[task] = median(c['input'] for c in xs) / median(c['input'] for c in as_)
-            groups.append(([log(c['input']) for c in xs], [log(c['input']) for c in as_]))
-    if missing or len(ratios) < len(tasks):
-        return dict(missing=missing or ['no cells'])
-    return dict(ratios=ratios, geomean=exp(sum(map(log, ratios.values())) / len(ratios)), p=permutation(groups)[1])
+def shared(runs, share, least, present=0):
+    """Whether the median over runs of share(classes) is at least `least`, the class present in at least `present`
+    runs; runs without a complete breakdown are taken at both extremes (none of their input, all of it)."""
+    answers = set()
+    for fill in (0.0, 1.0):
+        values = [share(c['shares']) if c['shares'] else fill for c in runs]
+        answers.add(median(values) >= least and sum(v > 0 for v in values) >= present)
+    return answers.pop() if len(answers) == 1 else NOT
 
 
-def differences(table, x, a):
-    """Fisher on each mechanical outcome of arm x against arm a, over the shared tasks where the outcome exists."""
-    tasks = [t for t in TASKS[x] if t in TASKS[a]]
-    rows = [c for c in table if c['task'] in tasks and c['arm'] in (x, a)]
-    missing = sorted(c['name'] for c in rows if c['outcomes'] is None)
-    keys = sorted({k for c in rows if c['outcomes'] for k in c['outcomes']})
-    tested = {}
-    for key in keys:
-        holding = {c['task'] for c in rows if c['outcomes'] and key in c['outcomes']}
-        values = [(c['arm'], c['outcomes'].get(key) if c['outcomes'] else None) for c in rows if c['task'] in holding]
-        values = [(g, v) for g, v in values if v != 'na']  # not applicable: neither pass nor failure
-        if any(v is None for _, v in values) or {g for g, _ in values} != {x, a}:
-            tested[key] = NOT  # missing, or an arm without an applicable observation
-            continue
-        count = lambda arm, fail: sum(1 for g, v in values if g == arm and (v is False) == fail)
-        tested[key] = fisher(count(x, True), count(x, False), count(a, True), count(a, False))
-    seen = {k: p for k, p in tested.items() if p != NOT and p < 0.05}
-    return dict(label='Difference seen, not replicated' if seen else NOT, seen=seen,
-                outcomes_tested=sum(p != NOT for p in tested.values()),
-                not_decided=[k for k, p in tested.items() if p == NOT], missing=missing, p=tested)
+def pick(table, arm, tasks=TASKS):
+    return [c for c in table if c['arm'] == arm and c['task'] in tasks]
 
 
-def stage(cell, causes):
-    """One run's stage reading: each check failing twice on the tree before the first review and passing twice on the
-    final tree is a repair, the reverse damage ('na' is no pass); the lead's stage-causes.json says whether the reviewer
-    named it before the repairing edit. An unresolved or absent result on either side, or a change without a cause
-    entry, adds "Not decided": the reading is incomplete. None when the run has no graded tree before its first review."""
-    grade = cell['grade']
-    if cell['verdict'] is None or (grade.get('stage') or {}).get('copy') is None or 'final_rows' not in grade:
-        return None
-    before = [rows_reading(r) for r in grade['stage_rows']]
-    after = [cell['first'], rows_reading(grade['final_rows'])]
-    pairs = {k: ([b.get(k) for b in before], [a.get(k) for a in after]) for k in set().union(*before, *after)}
-    for key, value in grade['stage_outcomes'].items():  # a recorded result already needs both passes to agree
-        pairs[key] = ([reading(key, value['result'])] * 2, [reading(key, grade['final'][key]['result'])] * 2)
-    every = lambda values, wanted: all(v is wanted for v in values)
-    changes = {k: 'repair' if every(b, False) else 'damage' for k, (b, a) in pairs.items()
-               if every(b, False) and every(a, True) or every(b, True) and every(a, False)}
-    named = {k: (causes.get(cell['name']) or {}).get(k) for k in changes}
-    incomplete = sorted(k for k, (b, a) in pairs.items() if None in b + a)
-    found = {(REPAIR if kind == 'repair' else 'stage did damage') if named[k] else UNKNOWN
-             for k, kind in changes.items() if named[k] is not None}
-    if incomplete or None in named.values():
-        found.add(NOT)
-    return dict(changes=changes, named=named, incomplete=incomplete, labels=sorted(found))
+def absent(table, arm):
+    return [f'{a} {t}: no runs' for t in TASKS for a in (arm, 'A') if not pick(table, a, (t,))]
 
 
-def stage_cost(table, arm, runs):
-    """Readable reviewed runs are complete stage readings only, in N and in the median; incomplete ones are listed. A
-    repair counts wherever it was read."""
-    mine = [c for c in table if c['arm'] == arm and runs.get(c['name'])]
-    readable = [c for c in mine if NOT not in runs[c['name']]['labels']]
-    shares = [(c['grade'].get('cost') or {}).get('stage_share') for c in readable]
-    repairs = [c['name'] for c in mine if REPAIR in runs[c['name']]['labels']]
-    missing = [c['name'] for c, s in zip(readable, shares) if s is None]
-    entry = dict(readable=len(readable), median_share=None if missing else mid(shares), repairs=repairs, missing=missing,
-                 incomplete=[c['name'] for c in mine if c not in readable], label=NOT)
-    if not missing and len(readable) >= 10 and entry['median_share'] >= 0.10 and not repairs:
-        upper, needed = zero_bound(len(readable))
-        entry.update(label=f'Cost confirmed, repair not seen in {len(readable)} runs', note=(
-            f'zero repairs in {len(readable)} runs allow a true repair rate up to {upper:.0%}; a confirming run of '
-            f'{needed} would bound it below 5%, bounding the repairs, not the effect of removing the stage'))
-    return entry
-
-
-def lean(table, reproduced):
-    cost = ratio(table, 'HL', 'H', TASKS['HL'])
-    group = {(t, arm): [c for c in table if c['task'] == t and c['arm'] == arm] for t in TASKS['HL'] for arm in ('HL', 'H')}
-    rows = [c for g in group.values() for c in g]
-    missing = cost.get('missing', []) + [c['name'] for c in rows if c['outcomes'] is None or None in c['outcomes'].values()
-                                         or 'assessment' not in c['grade'] or c['grade']['assessment'].get('severe')
-                                         and c['name'] not in reproduced]
-    entry = dict(cost=cost, label=NOT, missing=sorted(set(missing)))
-    if entry['missing']:
+def cost(table, arm):
+    """'Costs more than bare' for arm against A: per-task median input ratios, their geometric mean and the
+    permutation p on log input; any missing run, or a lower bound in A, leaves it Not decided."""
+    runs = pick(table, arm) + pick(table, 'A')
+    entry = dict(label=NOT, missing=[c['name'] for c in runs if not c['input']] + absent(table, arm),
+                 at_least=[c['name'] for c in runs if c['input'] and not c['complete']])
+    if entry['missing'] or any(c['arm'] == 'A' and c['name'] in entry['at_least'] for c in runs):
         return entry
-    worse, undecided = [], []
-    for task in TASKS['HL']:
-        hl, h = group[(task, 'HL')], group[(task, 'H')]
-        if sum(c['all_checks'] for c in hl) < sum(c['all_checks'] for c in h):
-            worse.append(f'{task}: fewer runs pass all checks')
-        for key in sorted({k for c in hl + h for k in c['outcomes']}):
-            seen = [[c['outcomes'].get(key) for c in g if c['outcomes'].get(key) != 'na'] for g in (hl, h)]
-            if not all(seen) or None in seen[0] + seen[1]:
-                undecided.append(f'{task}: {key}')  # absent, or an arm without an applicable observation
-            elif seen[0].count(False) / len(seen[0]) > seen[1].count(False) / len(seen[1]):
-                worse.append(f'{task}: {key} fails more often')
-    defects = lambda arm: {k for c in rows if c['arm'] == arm for k in reproduced.get(c['name'], [])}
-    entry.update(worse=worse, undecided=undecided, new_defects=sorted(defects('HL') - defects('H')))
-    if cost['geomean'] <= 0.8 and cost['p'] < 0.05 and not worse and not undecided and not entry['new_defects']:
-        entry['label'] = f'Lean version cheaper, loss not seen in {sum(c["arm"] == "HL" for c in rows)}'
-    return entry
+    inputs = lambda a, task: [c['input'] for c in pick(table, a, (task,))]
+    ratios = {t: median(inputs(arm, t)) / median(inputs('A', t)) for t in TASKS}
+    groups = [([log(v) for v in inputs(arm, t)], [log(v) for v in inputs('A', t)]) for t in TASKS]
+    geomean, p = exp(sum(map(log, ratios.values())) / len(ratios)), permutation(groups)[1]
+    return dict(entry, ratios=ratios, geomean=geomean, p=p, label='Costs more than bare' if geomean >= 1.25 and p < 0.05 else NOT)
 
 
-def tables(table):
-    found = {}
-    for arm, tasks in TASKS.items():
-        for task in tasks:
-            group = [c for c in table if c['arm'] == arm and c['task'] == task]
-            verdicts = [c['verdict'] or {} for c in group]
-            costs = [c['grade'].get('cost') or {} for c in group]
-            found[f'{arm} {task}'] = dict(
-                cells=len(group), missing=[c['name'] for c in group if c['verdict'] is None],
-                all_checks=sum(bool(c['all_checks']) for c in group), median_input=mid(c['input'] for c in group),
-                median_output=mid((v.get('usage') or {}).get('output_tokens') for v in verdicts),
-                median_seconds=mid(v.get('seconds') for v in verdicts),
-                median_after_edit_input=mid(k.get('after_edit_input') for k in costs),
-                median_stage_input=mid(k.get('stage_input') for k in costs),
-                passes={k: sum(c['outcomes'].get(k) is True for c in group if c['outcomes'])
-                        for k in sorted({k for c in group if c['outcomes'] for k in c['outcomes']})})
+def gap(table, arm):
+    """'Large completion gap seen' for arm against A: the same test on the runs passing all checks with nothing
+    outside scope, decided over every completion of the missing runs."""
+    unknown = [c['name'] for c in pick(table, arm) + pick(table, 'A') if c['all_checks'] is None]
+    if absent(table, arm):
+        return dict(label=NOT, missing=unknown + absent(table, arm))
+    answers, p = set(), None
+    for fill in product((False, True), repeat=len(unknown)):
+        value = dict(zip(unknown, fill))
+        passes = lambda runs: [float(value.get(c['name'], c['all_checks'])) for c in runs]
+        p = permutation([(passes(pick(table, arm, (t,))), passes(pick(table, 'A', (t,)))) for t in TASKS])[1]
+        answers.add(p < 0.05)
+    return dict(label='Large completion gap seen' if answers == {True} else NOT, missing=unknown, p=None if unknown else p,
+                passes={a: sum(bool(c['all_checks']) for c in pick(table, a)) for a in (arm, 'A')})
+
+
+def defects(cell):
+    """DESIGN "Defect shown in run N": what failed twice on the run's final tree (both readings of a check, both
+    passes of a witness, both attempts of a probe), and changes outside scope."""
+    verdict, grade = cell['verdict'], cell['grade']
+    if verdict is None or 'rows' not in grade or 'final' not in grade:
+        return None
+    checks = verdict['checks']
+    found = ['public checks'] if not checks['public_pass'] and not grade['rows']['public'] else []
+    found += [f'hidden row {r["id"]}' for r in checks['oracle'] if r['status'] == 'FAIL' and grade['rows']['rows'].get(r['id']) == 'FAIL']
+    found += ['outside scope: ' + ', '.join(checks['scope_violations'])] if checks['scope_violations'] else []
+    return found + [f'{k}: {v["result"]}' for k, v in grade['final'].items() if v['result'] in (True, 'html_400', 'other', 'fail')]
+
+
+def candidates(table, arm):
+    """DESIGN "Candidate to take out": each class other than work with at least 10% of the run's input at the median of
+    the arm's six runs, present in at least four; for H also on its four feature runs alone, present in at least three."""
+    runs, found = pick(table, arm), {}
+    for name in sorted({k for c in runs if c['shares'] for k in c['shares']} - {'work'}):
+        share = lambda classes, name=name: classes.get(name, 0.0)
+        rules = [shared(runs, share, 0.10, 4)] + ([shared(pick(table, arm, FEATURES), share, 0.10, 3)] if arm == 'H' else [])
+        found[name] = dict(label='Candidate to take out' if True in rules else NOT if NOT in rules else 'no',
+                           median_share=median(c['shares'].get(name, 0.0) for c in runs if c['shares']))
     return found
 
 
-def decide(runtime, cells_path):
-    root = Path(runtime['output']).parent
-    causes, reproduced = read(root / 'stage-causes.json') or {}, read(root / 'reproduced.json') or {}
-    table = list(cells(runtime, cells_path))
-    result = dict(engines={})
-    for engine in ENGINES:
-        mine = [c for c in table if c['engine'] == engine]
-        runs = {c['name']: stage(c, causes) for c in mine}
-        labels = {f'{x} vs A cost': ratio(mine, x, 'A', TASKS[x]) for x in ('D', 'H', 'HL')}
-        for entry in labels.values():
-            entry['label'] = ('Costs more than bare' if 'missing' not in entry and entry['geomean'] >= 1.25
-                              and entry['p'] < 0.05 else NOT)
-        labels.update({f'{x} vs {a} outcomes': differences(mine, x, a) for x, a in (('D', 'A'), ('H', 'A'), ('HL', 'H'))})
-        labels.update({f'{arm} review stage': stage_cost(mine, arm, runs) for arm in ('D', 'H')})
-        labels['HL vs H lean'] = lean(mine, reproduced)
-        labels['stage runs'] = dict(label=NOT if any(NOT in r['labels'] for r in runs.values() if r) else 'per run', runs={
-            name: sorted(n for n, r in runs.items() if r and name in r['labels']) for name in (REPAIR, 'stage did damage', UNKNOWN)})
-        result['engines'][engine] = dict(tables=tables(mine), labels=labels, stages={k: v for k, v in runs.items() if v},
-                                         cells=[dict(name=c['name'], faults=c['faults'], grade=dict(
-                                             (k, c['grade'][k]) for k in ('assessment', 'assessment_failures')
-                                             if k in c['grade'])) for c in mine])
-    result['predictions'] = predictions(table, result)
-    return result
+def within(entry, low, high=float('inf')):
+    """A ratio prediction low <= geometric mean <= high; an "at least" ratio decides it only when every larger one
+    gives the same answer."""
+    if 'geomean' not in entry:
+        return NOT
+    ratio = entry['geomean']
+    if not entry['at_least']:
+        return low <= ratio <= high
+    return False if ratio > high else True if ratio >= low and high == float('inf') else NOT
 
 
-def predictions(table, result):
-    def pick(**want):
-        return [c for c in table if all(c[k] in v if isinstance(v, tuple) else c[k] == v for k, v in want.items())]
-
-    def geomean(engine, key, test):
-        entry = result['engines'][engine]['labels'][key]
-        entry = entry.get('cost', entry)
-        return NOT if 'missing' in entry else test(entry['geomean'])
-
-    def repaired(c):
-        stage = c['grade'].get('stage') if c['verdict'] else None
-        if stage is None or stage['reviewed'] and stage['copy'] is None:
-            return None  # not a measurement, unlabelled, or reviewed with no tree before the review
-        run = result['engines'][c['engine']]['stages'].get(c['name'])
-        if not stage['reviewed'] or run is None:
-            return False if not stage['reviewed'] else None
-        return True if REPAIR in run['labels'] else None if NOT in run['labels'] else False
-
-    reviewed = lambda c: (c['grade'].get('stage') or {}).get('reviewed') if c['verdict'] else None  # graded and proved
-    features = ('F10', 'F11')
+def predictions(table, labels, reviews):
+    measured = lambda c, value: value if c['verdict'] else None
+    html = lambda c: measured(c, c['grade'].get('final', {}).get('malformed-json', {}).get('result', 'unresolved'))
     return dict(
-        P1={arm: bounds(lambda n: n >= 22, [c['checks'] for c in pick(arm=arm)]) for arm in ('A', 'D', 'H')},
-        P2={e: geomean(e, 'H vs A cost', lambda g, e=e: g >= (2.0 if e == 'claude' else 2.5)) for e in ENGINES},
-        P3={e: geomean(e, 'D vs A cost', lambda g, e=e: 1.4 <= g <= 2.6 if e == 'claude' else 2.0 <= g <= 4.0)
-            for e in ENGINES},
-        P4=dict(claude_reviews=bounds(lambda n: n >= 10, [reviewed(c) for c in pick(engine='claude', arm='D')]),
-                codex_reviews=bounds(lambda n: 2 <= n <= 6, [reviewed(c) for c in pick(engine='codex', arm='D')]),
-                claude_repairs=bounds(lambda n: n <= 2, [repaired(c) for c in pick(engine='claude', arm='D')])),
-        P5={arm: bounds(test, [c['outcomes'] and c['outcomes'].get('malformed-json')
-                               for c in pick(engine='claude', arm=arm, task=features)])
-            for arm, test in (('A', lambda n: n >= 7), ('D', lambda n: n <= 6))},
-        P6=dict(input={e: geomean(e, 'HL vs H lean', lambda g: g <= 0.7) for e in ENGINES},
-                checks=bounds(lambda hl, h: hl >= h - 1, *([c['all_checks'] for c in pick(arm=arm, task=features)]
-                                                          for arm in ('HL', 'H')))),
-        P7=bounds(lambda n: n >= 12, [c['grade'].get('coupling') if c['verdict'] else None for c in pick(arm='H', task=features)]))
+        P1={arm: bounds(lambda n: n >= 5, [c['checks'] for c in pick(table, arm)]) for arm in ('A', 'D', 'H')},
+        P2=within(labels['H cost'], 2.5), P3=within(labels['D cost'], 2.0, 4.0),
+        P4=bounds(lambda n: 1 <= n <= 3, [measured(c, (reviews or {}).get(c['name'])) for c in pick(table, 'D')]),
+        P5=bounds(lambda n: n >= 3, [None if html(c) in (None, 'unresolved') else html(c) == 'html_400'
+                                     for arm in ('A', 'D', 'H') for c in pick(table, arm, FEATURES)]),
+        P6=bounds(lambda n: n >= 3, [measured(c, c['grade'].get('coupling')) for c in pick(table, 'H', FEATURES)]),
+        P7=shared(pick(table, 'H', FEATURES), lambda classes: sum(classes.get(k, 0.0) for k in P7), 0.25),
+        P8=shared(pick(table, 'D'), lambda classes: classes.get('devlyn', 0.0), 0.15))
+
+
+def decide(runtime, cells_path):
+    table = list(cells(runtime, cells_path))
+    labels = {f'{arm} {kind}': make(table, arm) for arm in HARNESSES for kind, make in (('cost', cost), ('gap', gap), ('candidates', candidates))}
+    runs = {c['name']: dict(task=c['task'], arm=c['arm'], measured=c['verdict'] is not None, input=c['input'],
+                            at_least=c['complete'] is False, output=(c['verdict'] or {}).get('usage', {}).get('output_tokens'),
+                            seconds=(c['verdict'] or {}).get('seconds'), calls=(c['verdict'] or {}).get('usage', {}).get('calls'),
+                            shares=c['shares'], defects=defects(c), faults=c['faults']) for c in table}
+    return dict(runs=runs, labels=labels, predictions=predictions(table, labels, read(Path(runtime['output']).parent / 'reviews.json')),
+                undecidable=UNDECIDABLE)
 
 
 def text(result):
-    lines = []
-    for engine, found in result['engines'].items():
-        lines.append(f'== {engine}')
-        lines += [f'{key}: {json.dumps(row, default=str)}' for key, row in found['tables'].items()]
-        lines += [f'{key}: {entry["label"]} {json.dumps({k: v for k, v in entry.items() if k != "label"}, default=str)}'
-                  for key, entry in found['labels'].items()]
-        lines += [f'{name}: {", ".join(run["labels"])} {json.dumps(run["changes"])}' for name, run in found['stages'].items()
-                  if run['labels']]
-        lines += [f'fault {c["name"]}: {f["reason"]} account={f["account"]} input={(f["usage"] or {}).get("input_tokens")} '
-                  f'output={(f["usage"] or {}).get("output_tokens")}' for c in found['cells'] for f in c['faults']]
-        lines += [f'assessor {c["name"]}: ' + (f'complete={c["grade"]["assessment"]["complete"]} severe='
-                  f'{c["grade"]["assessment"]["severe"]}' if 'assessment' in c['grade'] else 'no valid verdict') +
-                  f', failed attempts {len(c["grade"].get("assessment_failures", []))}' for c in found['cells'] if c['grade']]
-    lines.append('== predictions')
-    lines += [f'{key}: {json.dumps(value)}' for key, value in result['predictions'].items()]
+    lines = ['== runs']
+    for name, run in result['runs'].items():
+        shares = ', '.join(f'{k} {v:.0%}' for k, v in sorted((run['shares'] or {}).items(), key=lambda kv: -kv[1]))
+        lines.append(f'{name}: ' + (f'input {"at least " if run["at_least"] else ""}{run["input"]:,} output {run["output"]:,} '
+                                    f'seconds {run["seconds"]:.0f} calls {run["calls"]} | {shares or "no breakdown"} | defects '
+                                    f'{run["defects"]}' if run['measured'] else 'not measured'))
+        lines += [f'  fault: {f["reason"]} account={f["account"]} usage={f["usage"]}' for f in run['faults']]
+    lines.append('== labels')
+    for key, entry in result['labels'].items():
+        if key.endswith('candidates'):
+            lines += [f'{key} {name}: {e["label"]} (median share {e["median_share"]:.0%})' for name, e in entry.items()]
+        else:
+            ratios = ' '.join(f'{t} {r:.2f}' for t, r in entry.get('ratios', {}).items())
+            lines.append(f'{key}: {entry["label"]}' + (f' | ratios {ratios} geomean {"at least " if entry["at_least"] else ""}'
+                                                       f'{entry["geomean"]:.2f}' if ratios else '')
+                         + f' | {json.dumps({k: v for k, v in entry.items() if k not in ("label", "ratios", "geomean")})}')
+    lines += ['== predictions'] + [f'{key}: {json.dumps(value)}' for key, value in result['predictions'].items()]
+    lines += ['== not decidable at this size'] + [f'- {line}' for line in result['undecidable']]
     return '\n'.join(lines) + '\n'
 
 
 if __name__ == '__main__':
-    decision = decide(json.loads(Path(sys.argv[1]).read_text()), sys.argv[2] if len(sys.argv) > 2 else HERE / 'cells.tsv')
+    decision = decide(json.loads(Path(sys.argv[1]).read_text()), HERE / 'cells.tsv')
     (HERE / 'results').mkdir(exist_ok=True)
     (HERE / 'results/decision.json').write_text(json.dumps(decision, indent=1, default=str) + '\n')
     (HERE / 'results/decision.txt').write_text(text(decision))

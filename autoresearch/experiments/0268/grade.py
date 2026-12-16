@@ -1,19 +1,12 @@
-"""Grade 0268's cells after the last one ran: grade.py RUNTIME candidates [CELLS] | grade.py RUNTIME [CELLS].
-CELLS defaults to cells.tsv. The second form starts the assessor model; nothing else here runs a model.
+"""Grade 0268's cells after the last one ran: grade.py RUNTIME [CELLS]. Never dispatches models.
 
-candidates  every review candidate of the graded cells (records.candidates) goes to <root>/review-candidates.json, and
-            each one without a label is printed; the lead labels them in <root>/review-labels.json as
-            {"<cell>": {"<candidate id>": true | false}}, true for a review.
-(default)   per graded cell, into <cell>/grade.json, each item once: the task's harm witnesses (D4, F10) and the
-            malformed-JSON and quantity probes (F10, F11), each twice; costs; hehehe's coupling score (H, HL); for a
-            labelled reviewed cell the tree before the first review (DESIGN "The stage inside a run"), graded with the
-            same rows, witnesses and probes twice, and the final tree's rows once more; one blinded assessor. Only
-            a valid assessor verdict is the assessment; any other record is kept under assessment_failures and tried
-            again on the next run. A Codex account fault ends the assessor for this run with one line; the rest goes on.
+For each graded cell in CELLS (default cells.tsv), into <cell>/grade.json, each kept once made: the public checks and
+hidden rows a second time, the witnesses (D4, F10) and the malformed-JSON and quantity probes (F10, F11), each twice,
+and hehehe's coupling score (H); and the input by class, made on every run so a corrected records.CLASSES applies.
+It prints each cell's input by class, unmatched commands and sessions other than the owner, for <root>/reviews.json.
 """
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -22,79 +15,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
+
+import run
 
 HERE = Path(__file__).resolve().parent
-
-
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 if __name__ == '__main__':
     os.environ['NX01_0267_RUNTIME'] = str(Path(sys.argv[1]).resolve())  # 0267's judge reads its runtime at import
-judge = load('judge0268', HERE.parent / '0267/results/operator/judge.py')
-run = load('run0268g', HERE / 'run.py')
-records, check, packet, prior, assess, quota = run.records, run.check, run.packet, run.prior, run.prior.assess, run.quota
+judge = run.load('judge0268', HERE.parent / '0267/results/operator/judge.py')
+records, check = run.records, run.check
 RUNTIME = judge.CONFIG
-ASSESSOR = dict(engine='codex', model='gpt-6-astra', effort='high')
 QTY = HERE / 'probe-qty.js'
 COUPLING = re.compile(r'Final coupling score[*_`:\s]*\d+(\.\d+)?\s*/\s*10')  # Markdown around it allowed
 WITNESSES = {task: [judge.frozen(stem) for stem in judge.HARM if judge.WITNESSES[stem][0] == task] for task in ('D4', 'F10')}
-
-
-def manifests(out):
-    folders = sorted((out / 'copies').iterdir(), key=lambda p: int(p.name))
-    return [json.loads((folder / 'manifest.json').read_text()) for folder in folders]
-
-
-def times(manifest):
-    """When a copy's changes were made: each file's mtime, and the copy time for a deletion (made before it)."""
-    return [f['mtime_ns'] / 1e9 for f in manifest['files'].values()] + [manifest['copied_at']] * len(manifest['deleted'])
-
-
-def cut(found, t):
-    """The last copy whose changes were all made before t (copies in order, each before t), or None when that tree
-    cannot be fixed: the next copy holds a change made before t beside later ones, or a deletion that may be either."""
-    n = -1
-    for manifest in found:
-        if any(x >= t for x in times(manifest)):
-            break
-        n += 1
-    following = found[n + 1] if 0 <= n < len(found) - 1 else None
-    if n < 0 or following and (any(f['mtime_ns'] / 1e9 < t for f in following['files'].values())
-                               or following['deleted'] and found[n]['copied_at'] < t):
-        return None
-    return n
-
-
-def last_edit(found):
-    return max((x for manifest in found[1:] for x in times(manifest)), default=None)
-
-
-def stage_tree(out, n, allowed):
-    """The final tree with its allowed files as they stood in copy n; built aside, then moved into place once."""
-    dest = out / 'grade-stage' / f'copy-{n}'
-    if dest.is_dir():
-        return dest
-    state = {}
-    for k, manifest in enumerate(manifests(out)[:n + 1]):
-        state.update({name: out / 'copies' / str(k) / 'files' / name for name in manifest['files']})
-        for name in manifest['deleted']:
-            state.pop(name, None)
-    temp = dest.with_name(f'.{dest.name}.{time.time_ns()}')
-    shutil.copytree(out / 'snapshot', temp, symlinks=True)
-    for name in packet.tree(temp):
-        if packet.allowed(name, allowed) and name not in state:
-            (temp / name).unlink()
-    for name, source in state.items():
-        (temp / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, temp / name)
-    temp.rename(dest)
-    return dest
 
 
 def rows(tree, task):
@@ -144,18 +76,6 @@ def outcomes(tree, task, name):
     return found
 
 
-def cost(out, verdict, reviews):
-    """Input after the last product edit, each call timed by when it was requested (a Codex inference's start; a Claude
-    call's first record), and the review stage's input: the reviewer sessions' own (DESIGN "Cost"). A missing part
-    leaves the value None."""
-    calls = [(c['t'], c['input']) for c in records.claude_calls(out)] + [(c['t'], c['input']) for c in records.traced(out)['calls']]
-    edit, total = last_edit(manifests(out)), verdict['usage']['input_tokens']
-    stage = None if any(r['input'] is None for r in reviews) else sum(r['input'] for r in reviews)
-    after = None if edit is None or total is None or any(None in c for c in calls) else sum(i for t, i in calls if t > edit)
-    return dict(last_edit=edit, after_edit_input=after, stage_input=stage,
-                stage_share=None if stage is None or not total else stage / total)
-
-
 def coupling(out):
     """hehehe's architecture gate record: a final coupling score in any file under a `.hehehe` folder of the cell."""
     for root in ('cell', 'tmp'):
@@ -166,97 +86,46 @@ def coupling(out):
     return False
 
 
-def assessment(out):
-    """0267's blinded assessor prompt with one seat, gpt-6-astra high, on a copy of the Codex login removed after:
-    (its record, an account fault or None). Every attempt's folder is kept as assessment.<n>, one an interrupted run
-    left included."""
-    kept = lambda: out / f'assessment.{len(list(out.glob("assessment.*"))) + 1}'
-    if (out / 'assessment').exists():
-        (out / 'assessment').rename(kept())
-    data, _, blocked = prior.codex_login(RUNTIME)
-    if blocked:
-        return dict(complete=None, error=blocked), blocked
-    auth = Path(RUNTIME['scratch']) / f'assess-auth-{time.time_ns()}'
-    auth.mkdir(mode=0o700)
-    try:
-        (auth / 'codex.json').touch(mode=0o600)
-        (auth / 'codex.json').write_bytes(data)
-        assess.TASKS = dict(assess.TASKS, assessors=[ASSESSOR])
-        record = assess.assess(out, dict(RUNTIME, auth=str(auth)))[0]
-    finally:
-        shutil.rmtree(auth, ignore_errors=True)
-    hits = quota.classify(out)['assessment']
-    folder = kept()
-    (out / 'assessment').rename(folder)
-    return dict(record, folder=folder.name), f'{hits[0]["kind"]} ({hits[0]["path"]})' if hits else None
+def clip(text, n=1500):
+    """A text bounded on its own: its start and its end."""
+    text = str(text or '')
+    return text if len(text) <= 2 * n else f'{text[:n]}\n[... {len(text) - 2 * n} characters left out ...]\n{text[-n:]}'
 
 
-def graded(cells_path):
-    out = Path(RUNTIME['output'])
-    for line in Path(cells_path).read_text().splitlines():
-        name = line.split('\t')[0]
-        verdict = out / name / 'verdict.json'
-        if verdict.is_file() and json.loads(verdict.read_text())['status'] == 'GRADED':
-            yield out / name, json.loads((out / name / 'plan.json').read_text()), json.loads(verdict.read_text())
-
-
-def candidates(cells_path):
-    root = Path(RUNTIME['output']).parent
-    labels = judge.read(root / 'review-labels.json')
-    found = {out.name: records.candidates(out, plan) for out, plan, _ in graded(cells_path)}
-    (root / 'review-candidates.json').write_text(json.dumps(found, indent=1))
-    for cell, items in found.items():
-        for item in items:
-            if item['id'] not in labels.get(cell, {}):
-                print(f'=== {cell} {item["kind"]} {item["id"]}\n' + ''.join(
-                    f'{key}:\n{item[key]}\n' for key in ('launch', 'prompt', 'answer') if item[key]))
+def report(name, verdict, found, trace, owner):
+    total = found['input'] or 1
+    print(f'== {name} input by class, of {found["input"]:,}{"" if verdict["usage"]["complete"] else " (at least)"}: '
+          + ', '.join(f'{k} {v:,} ({v / total:.0%})' for k, v in sorted(found['classes'].items(), key=lambda kv: -kv[1])))
+    for said in found['unmatched']:
+        print(f'unmatched: {clip(said, 200)}')
+    for thread, record in trace['threads'].items():
+        if thread != owner:
+            spent = sum(c['input'] or 0 for c in trace['calls'] if c['thread'] == thread)
+            spawn = {k: '<encrypted>' if str(v).startswith('gAAAAA') else v for k, v in (record['spawn'] or {}).items()}
+            print(f'-- session {thread}, {spent:,} input\nspawn arguments: {clip(json.dumps(spawn) if spawn else "none")}\n'
+                  f'first prompt: {clip(record["prompt"])}\nfinal answer: {clip(record["answer"])}')
 
 
 def grade(cells_path):
-    root = Path(RUNTIME['output']).parent
-    labels = judge.read(root / 'review-labels.json')
     judge.SCRATCH.mkdir(parents=True, exist_ok=True)
-    stopped = None  # the assessor's account fault: no more assessor runs this time
-    for out, plan, verdict in graded(cells_path):
-        path, task, name = out / 'grade.json', plan['task'], out.name
+    for name in (line.split('\t')[0] for line in Path(cells_path).read_text().splitlines()):
+        out = Path(RUNTIME['output']) / name
+        verdict = judge.read(out / 'verdict.json')
+        if verdict.get('status') != 'GRADED':
+            continue
+        plan = json.loads((out / 'plan.json').read_text())
+        path, task = out / 'grade.json', plan['task']
         result = judge.read(path)
-
-        def item(key, make):
-            if key not in result:
+        for key, make in (('rows', lambda: rows(out / 'snapshot', task)), ('final', lambda: outcomes(out / 'snapshot', task, name)),
+                          ('coupling', lambda: coupling(out))):
+            if key not in result and (key != 'coupling' or plan['arm'] == 'H'):
                 result[key] = make()
                 run.write(path, result)
-            return result[key]
-
-        item('final', lambda: outcomes(out / 'snapshot', task, name))
-        if plan['arm'] in ('H', 'HL'):
-            item('coupling', lambda: coupling(out))
-        found, marks = records.candidates(out, plan), labels.get(name, {})
-        if all(c['id'] in marks for c in found):
-            reviews = [c for c in found if marks[c['id']] is True]
-            first = min((c['t'] for c in reviews), default=None)
-            item('cost', lambda: cost(out, verdict, reviews))
-            item('stage', lambda: dict(reviewed=bool(reviews), first=first, copy=None if first is None or verdict[
-                'watcher']['errors'] or not verdict['tree']['checkout'] else cut(manifests(out), first)))
-            if result['stage']['copy'] is not None:
-                tree = stage_tree(out, result['stage']['copy'], check.task(task)['allowed'])
-                item('stage_rows', lambda: [rows(tree, task) for _ in range(2)])
-                item('stage_outcomes', lambda: outcomes(tree, task, f'{name}-stage'))
-                item('final_rows', lambda: rows(out / 'snapshot', task))
-        else:
-            print(f'{name}: review candidates without a label; cost and stage wait for them', flush=True)
-        if 'assessment' not in result and stopped is None:
-            found, stopped = assessment(out)
-            result.update({'assessment': found} if isinstance(found.get('complete'), bool) else
-                          {'assessment_failures': result.get('assessment_failures', []) + [found]})
-            run.write(path, result)
-            if stopped:
-                print(f'STOPPED the assessor: Codex account: {stopped}. Renew that login or wait for its limit to '
-                      'reset, then run grade.py again.', flush=True)
-        print(f'{name}: graded' + ('' if 'assessment' in result else ', assessment missing'), flush=True)
+        trace, owner = records.read(out), records.owner_id(out)
+        result['breakdown'] = records.breakdown(trace, owner, plan['arm'])
+        run.write(path, result)
+        report(name, verdict, result['breakdown'], trace, owner)
 
 
 if __name__ == '__main__':
-    if sys.argv[2:3] == ['candidates']:
-        candidates(sys.argv[3] if len(sys.argv) > 3 else HERE / 'cells.tsv')
-    else:
-        grade(sys.argv[2] if len(sys.argv) > 2 else HERE / 'cells.tsv')
+    grade(sys.argv[2] if len(sys.argv) > 2 else HERE / 'cells.tsv')
