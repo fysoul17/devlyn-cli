@@ -1,0 +1,44 @@
+== runs
+c001-D4-codex-D-r1: input 1,501,794 output 12,764 seconds 400 calls 37 | work 59%, mixed 30%, other sessions 7%, devlyn 3% | defects [] | outside scope []
+c002-F10-codex-H-r1: input 1,065,288 output 16,327 seconds 459 calls 25 | mixed 60%, work 21%, several parts 13%, full-resolve 3%, experience-memory 3% | defects [] | outside scope []
+c003-F11-codex-H-r1: input 708,298 output 7,743 seconds 244 calls 20 | mixed 71%, several parts 12%, work 11%, full-resolve 4%, resume 2% | defects [] | outside scope []
+c004-D4-codex-A-r1: input 672,985 output 9,455 seconds 286 calls 21 | work 100% | defects [] | outside scope []
+c005-F10-codex-D-r1: input 897,279 output 14,364 seconds 406 calls 25 | work 50%, mixed 33%, devlyn 11%, other sessions 6% | defects [] | outside scope []
+c006-F11-codex-D-r1: input 475,701 output 4,902 seconds 145 calls 18 | mixed 55%, work 24%, other sessions 11%, devlyn 9% | defects [] | outside scope []
+c007-D4-codex-A-r2: input 722,712 output 10,120 seconds 311 calls 21 | work 100% | defects [] | outside scope []
+c008-F10-codex-H-r2: input 1,205,542 output 17,557 seconds 524 calls 29 | mixed 59%, work 24%, several parts 14%, full-resolve 3% | defects ['f10-one-process-two-apps: True', 'f10-one-process-path-alias: True'] | outside scope []
+c009-F11-codex-A-r1: input 95,918 output 2,274 seconds 78 calls 7 | work 100% | defects [] | outside scope []
+c010-D4-codex-D-r2: input 2,018,323 output 17,699 seconds 549 calls 40 | mixed 52%, work 44%, devlyn 3%, other sessions 1% | defects [] | outside scope []
+c011-F10-codex-D-r2: input 458,976 output 9,766 seconds 270 calls 14 | mixed 49%, work 46%, devlyn 5% | defects [] | outside scope []
+c012-F11-codex-D-r2: input 644,812 output 6,717 seconds 210 calls 26 | work 37%, mixed 32%, other sessions 17%, devlyn 13% | defects [] | outside scope []
+c013-D4-codex-H-r1: input 1,044,601 output 11,634 seconds 365 calls 25 | mixed 74%, work 25%, resolve 1% | defects [] | outside scope []
+c014-F10-codex-A-r1: input 207,804 output 5,937 seconds 179 calls 10 | work 100% | defects ['malformed-json: html_400'] | outside scope []
+c015-F11-codex-A-r2: input 111,032 output 3,005 seconds 123 calls 8 | work 100% | defects [] | outside scope []
+c016-D4-codex-H-r2: input 1,267,756 output 12,628 seconds 396 calls 30 | mixed 53%, work 43%, several parts 2%, resolve 1% | defects [] | outside scope []
+c017-F10-codex-A-r2: input 196,223 output 5,369 seconds 167 calls 11 | work 100% | defects [] | outside scope []
+c018-F11-codex-H-r2: input 609,393 output 8,316 seconds 248 calls 19 | mixed 79%, work 15%, full-resolve 4%, resume 2% | defects [] | outside scope []
+== labels
+D cost: Costs more than bare | ratios D4 2.52 F10 3.36 F11 5.41 geomean 3.58 | {"missing": [], "at_least": [], "p": 0.009259259259259259}
+D gap: Not decided | {"missing": [], "p": 1.0, "passes": {"D": 6, "A": 6}}
+D candidates devlyn: no (median share 7%)
+D candidates other sessions: no (median share 7%)
+H cost: Costs more than bare | ratios D4 1.66 F10 5.62 F11 6.37 geomean 3.90 | {"missing": [], "at_least": [], "p": 0.009259259259259259}
+H gap: Not decided | {"missing": [], "p": 1.0, "passes": {"H": 6, "A": 6}}
+H candidates experience-memory: no (median share 0%)
+H candidates full-resolve: no (median share 3%)
+H candidates resolve: no (median share 0%)
+H candidates resume: no (median share 0%)
+H candidates several parts: Candidate to take out (median share 7%)
+== predictions
+P1: {"A": true, "D": true, "H": true}
+P2: true
+P3: true
+P4: false
+P6: true
+P7: false
+P8: false
+== not decidable at this size
+- whether either harness completes more or less often than bare, short of that gap
+- whether taking a candidate out loses anything
+- what a review step contributes
+- anything on Claude

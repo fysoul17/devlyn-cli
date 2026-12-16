@@ -1,0 +1,500 @@
+{
+ "runs": {
+  "c001-D4-codex-D-r1": {
+   "task": "D4",
+   "arm": "D",
+   "measured": true,
+   "usage": {
+    "input_tokens": 1501794,
+    "calls": 37,
+    "output_tokens": 12764,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 399.58046975001344,
+   "shares": {
+    "devlyn": 0.03349593885712688,
+    "mixed": 0.3032539749126711,
+    "work": 0.5923582062519893,
+    "other sessions": 0.07089187997821272
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c002-F10-codex-H-r1": {
+   "task": "F10",
+   "arm": "H",
+   "measured": true,
+   "usage": {
+    "input_tokens": 1065288,
+    "calls": 25,
+    "output_tokens": 16327,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 459.32481208301033,
+   "shares": {
+    "full-resolve": 0.03243254406320169,
+    "mixed": 0.6029486861768836,
+    "several parts": 0.12589459376243795,
+    "work": 0.21197178603344824,
+    "experience-memory": 0.026752389964028508
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c003-F11-codex-H-r1": {
+   "task": "F11",
+   "arm": "H",
+   "measured": true,
+   "usage": {
+    "input_tokens": 708298,
+    "calls": 20,
+    "output_tokens": 7743,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 243.83836054199492,
+   "shares": {
+    "full-resolve": 0.039023123035784375,
+    "mixed": 0.7105963873962654,
+    "several parts": 0.12344945206678545,
+    "resume": 0.016776836868097892,
+    "work": 0.11015420063306687
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c004-D4-codex-A-r1": {
+   "task": "D4",
+   "arm": "A",
+   "measured": true,
+   "usage": {
+    "input_tokens": 672985,
+    "calls": 21,
+    "output_tokens": 9455,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 285.55951550000464,
+   "shares": {
+    "work": 1.0
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c005-F10-codex-D-r1": {
+   "task": "F10",
+   "arm": "D",
+   "measured": true,
+   "usage": {
+    "input_tokens": 897279,
+    "calls": 25,
+    "output_tokens": 14364,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 405.93302870800835,
+   "shares": {
+    "devlyn": 0.10679509940609332,
+    "mixed": 0.3303543268035917,
+    "work": 0.4999348028873962,
+    "other sessions": 0.06291577090291871
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c006-F11-codex-D-r1": {
+   "task": "F11",
+   "arm": "D",
+   "measured": true,
+   "usage": {
+    "input_tokens": 475701,
+    "calls": 18,
+    "output_tokens": 4902,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 144.8079682919779,
+   "shares": {
+    "devlyn": 0.089634034824396,
+    "mixed": 0.55445332257027,
+    "work": 0.24309808051696338,
+    "other sessions": 0.11281456208837064
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c007-D4-codex-A-r2": {
+   "task": "D4",
+   "arm": "A",
+   "measured": true,
+   "usage": {
+    "input_tokens": 722712,
+    "calls": 21,
+    "output_tokens": 10120,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 311.2588704160007,
+   "shares": {
+    "work": 1.0
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c008-F10-codex-H-r2": {
+   "task": "F10",
+   "arm": "H",
+   "measured": true,
+   "usage": {
+    "input_tokens": 1205542,
+    "calls": 29,
+    "output_tokens": 17557,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 524.3722486659826,
+   "shares": {
+    "full-resolve": 0.03324479777560632,
+    "mixed": 0.5876402481207623,
+    "work": 0.24056814279386368,
+    "several parts": 0.13854681130976773
+   },
+   "defects": [
+    "f10-one-process-two-apps: True",
+    "f10-one-process-path-alias: True"
+   ],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c009-F11-codex-A-r1": {
+   "task": "F11",
+   "arm": "A",
+   "measured": true,
+   "usage": {
+    "input_tokens": 95918,
+    "calls": 7,
+    "output_tokens": 2274,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 77.53206658299314,
+   "shares": {
+    "work": 1.0
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c010-D4-codex-D-r2": {
+   "task": "D4",
+   "arm": "D",
+   "measured": true,
+   "usage": {
+    "input_tokens": 2018323,
+    "calls": 40,
+    "output_tokens": 17699,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 548.6448805420077,
+   "shares": {
+    "devlyn": 0.03037571290620976,
+    "mixed": 0.5230654360080126,
+    "work": 0.44035815872880607,
+    "other sessions": 0.006200692356971605
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c011-F10-codex-D-r2": {
+   "task": "F10",
+   "arm": "D",
+   "measured": true,
+   "usage": {
+    "input_tokens": 458976,
+    "calls": 14,
+    "output_tokens": 9766,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 270.1754272909893,
+   "shares": {
+    "devlyn": 0.0479502196193265,
+    "mixed": 0.4910060656766367,
+    "work": 0.4610437147040368
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c012-F11-codex-D-r2": {
+   "task": "F11",
+   "arm": "D",
+   "measured": true,
+   "usage": {
+    "input_tokens": 644812,
+    "calls": 26,
+    "output_tokens": 6717,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 209.88980179198552,
+   "shares": {
+    "devlyn": 0.1314987934467721,
+    "mixed": 0.3224877948921546,
+    "work": 0.37428118583401054,
+    "other sessions": 0.17173222582706277
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c013-D4-codex-H-r1": {
+   "task": "D4",
+   "arm": "H",
+   "measured": true,
+   "usage": {
+    "input_tokens": 1044601,
+    "calls": 25,
+    "output_tokens": 11634,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 364.60922591600684,
+   "shares": {
+    "resolve": 0.012612471173203932,
+    "mixed": 0.7412246398385604,
+    "work": 0.2461628889882357
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c014-F10-codex-A-r1": {
+   "task": "F10",
+   "arm": "A",
+   "measured": true,
+   "usage": {
+    "input_tokens": 207804,
+    "calls": 10,
+    "output_tokens": 5937,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 178.79249370802427,
+   "shares": {
+    "work": 1.0
+   },
+   "defects": [
+    "malformed-json: html_400"
+   ],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c015-F11-codex-A-r2": {
+   "task": "F11",
+   "arm": "A",
+   "measured": true,
+   "usage": {
+    "input_tokens": 111032,
+    "calls": 8,
+    "output_tokens": 3005,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 122.59046500001568,
+   "shares": {
+    "work": 1.0
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c016-D4-codex-H-r2": {
+   "task": "D4",
+   "arm": "H",
+   "measured": true,
+   "usage": {
+    "input_tokens": 1267756,
+    "calls": 30,
+    "output_tokens": 12628,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 395.7622834169888,
+   "shares": {
+    "resolve": 0.012470854012917313,
+    "mixed": 0.5327760231464099,
+    "work": 0.4315002255954616,
+    "several parts": 0.023252897245211224
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c017-F10-codex-A-r2": {
+   "task": "F10",
+   "arm": "A",
+   "measured": true,
+   "usage": {
+    "input_tokens": 196223,
+    "calls": 11,
+    "output_tokens": 5369,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 166.95732391701313,
+   "shares": {
+    "work": 1.0
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  },
+  "c018-F11-codex-H-r2": {
+   "task": "F11",
+   "arm": "H",
+   "measured": true,
+   "usage": {
+    "input_tokens": 609393,
+    "calls": 19,
+    "output_tokens": 8316,
+    "complete": true,
+    "gaps": []
+   },
+   "seconds": 248.44797245800146,
+   "shares": {
+    "full-resolve": 0.04308877850582465,
+    "mixed": 0.7863743101742225,
+    "resume": 0.023465973517910445,
+    "work": 0.14707093780204236
+   },
+   "defects": [],
+   "faults": [],
+   "outside_scope": [],
+   "why": null
+  }
+ },
+ "labels": {
+  "D cost": {
+   "label": "Costs more than bare",
+   "missing": [],
+   "at_least": [],
+   "ratios": {
+    "D4": 2.5221212053905684,
+    "F10": 3.356842488249548,
+    "F11": 5.41441410968833
+   },
+   "geomean": 3.578899161568905,
+   "p": 0.009259259259259259
+  },
+  "D gap": {
+   "label": "Not decided",
+   "missing": [],
+   "p": 1.0,
+   "passes": {
+    "D": 6,
+    "A": 6
+   }
+  },
+  "D candidates": {
+   "devlyn": {
+    "label": "no",
+    "median_share": 0.06879212722186125
+   },
+   "other sessions": {
+    "label": "no",
+    "median_share": 0.06690382544056572
+   }
+  },
+  "H cost": {
+   "label": "Costs more than bare",
+   "missing": [],
+   "at_least": [],
+   "ratios": {
+    "D4": 1.6567757901607585,
+    "F10": 5.620490709779297,
+    "F11": 6.367194974631554
+   },
+   "geomean": 3.899378334209294,
+   "p": 0.009259259259259259
+  },
+  "H gap": {
+   "label": "Not decided",
+   "missing": [],
+   "p": 1.0,
+   "passes": {
+    "H": 6,
+    "A": 6
+   }
+  },
+  "H candidates": {
+   "experience-memory": {
+    "label": "no",
+    "median_share": 0.0
+   },
+   "full-resolve": {
+    "label": "no",
+    "median_share": 0.032838670919404005
+   },
+   "resolve": {
+    "label": "no",
+    "median_share": 0.0
+   },
+   "resume": {
+    "label": "no",
+    "median_share": 0.0
+   },
+   "several parts": {
+    "label": "Candidate to take out",
+    "median_share": 0.07335117465599834
+   }
+  }
+ },
+ "predictions": {
+  "P1": {
+   "A": true,
+   "D": true,
+   "H": true
+  },
+  "P2": true,
+  "P3": true,
+  "P4": false,
+  "P6": true,
+  "P7": false,
+  "P8": false
+ },
+ "undecidable": [
+  "whether either harness completes more or less often than bare, short of that gap",
+  "whether taking a candidate out loses anything",
+  "what a review step contributes",
+  "anything on Claude"
+ ]
+}
