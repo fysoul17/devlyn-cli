@@ -42,7 +42,7 @@ Owners: claude-opus-5-5 high and gpt-6.3-astra xhigh, native children at the sam
 
 ## Cells
 
-2 engines x (A, D, H x D4, F10, F11 + HL x F10, F11) x 4 repeats = **88**. Order is shuffled inside each task and repeat from a fixed seed. Two cells per engine run at a time; checks run one at a time. The watchdog is 2,700 s. An account or launch fault gets one new attempt; after that the cell is missing. Every attempt that ran an owner is kept and its usage reported.
+2 engines x (A, D, H x D4, F10, F11 + HL x F10, F11) x 4 repeats = **88**. Order is shuffled inside each task and repeat from a fixed seed. Two cells per engine run at a time; checks run one at a time. The watchdog is 2,700 s. An attempt whose owner did not start, or that met an account limit, a failed login or an API outage, is a fault: it is archived whole, the run stops, and the operator starts it again once the cause is gone. A cell whose second attempt fails for a cause other than an account is missing. Every attempt that ran an owner is kept and its usage reported.
 
 ## Outcomes
 
@@ -52,7 +52,7 @@ Mechanical, on the final tree:
 3. reported apart, because the F10 request mentions neither: the F10 harm witnesses and the malformed-JSON class on F10 and F11;
 4. the quantity probe: `qty: 1.5` is accepted by F10 and refused by F11 with `400 invalid_batch`, the store unchanged.
 
-Cost: input (cached and children included), output and owner seconds per run; input spent after the last product edit; in D, the review stage's input (the reviewer sessions plus the owner calls that launch them and read their result).
+Cost: input (cached and children included), output and owner seconds per run; input spent after the last product edit; in D, the review stage's input: what the reviewer sessions themselves read. The owner's calls that launch them and read their answers are not counted, so it is a lower bound.
 
 **The stage inside a run.** Every 2 seconds a host process copies the allowed files when they changed, with their modification times. The tree before the review is the last copy whose files were all written before the first review call. A tree that cannot be fixed that way is unknown. It is graded like the final one.
 

@@ -9,7 +9,7 @@ reads "Not decided", with the missing cells named, and so does a count predictio
 missing cells gives the same answer. "Not applicable" is neither a pass nor a failure anywhere. "All checks" is public
 checks, hidden rows and scope; P1's "public and hidden checks" leaves scope out.
 """
-from itertools import combinations
+from itertools import combinations, product
 import json
 from math import ceil, comb, exp, log
 from pathlib import Path
@@ -90,10 +90,11 @@ def cells(runtime, cells_path):
         yield cell
 
 
-def bounds(values, test):
-    """A count predicate over values that may be missing: its answer when every possible count agrees."""
-    known, missing = sum(v is True for v in values), sum(v is None for v in values)
-    answers = {test(n) for n in range(known, known + missing + 1)}
+def bounds(test, *groups):
+    """A count predicate over groups of values that may be missing (None): its answer when every possible count of the
+    missing ones agrees."""
+    ranges = [range(sum(v is True for v in g), sum(v is True or v is None for v in g) + 1) for g in groups]
+    answers = {test(*counts) for counts in product(*ranges)}
     return answers.pop() if len(answers) == 1 else NOT
 
 
@@ -128,7 +129,8 @@ def differences(table, x, a):
         count = lambda arm, fail: sum(1 for g, v in values if g == arm and (v is False) == fail)
         tested[key] = fisher(count(x, True), count(x, False), count(a, True), count(a, False))
     seen = {k: p for k, p in tested.items() if p != NOT and p < 0.05}
-    return dict(label='Difference seen, not replicated' if seen else NOT, seen=seen, outcomes_tested=len(keys),
+    return dict(label='Difference seen, not replicated' if seen else NOT, seen=seen,
+                outcomes_tested=sum(p != NOT for p in tested.values()),
                 not_decided=[k for k, p in tested.items() if p == NOT], missing=missing, p=tested)
 
 
@@ -158,12 +160,15 @@ def stage(cell, causes):
 
 
 def stage_cost(table, arm, runs):
-    readable = [c for c in table if c['arm'] == arm and runs.get(c['name'])]
+    """Readable reviewed runs are complete stage readings only, in N and in the median; incomplete ones are listed. A
+    repair counts wherever it was read."""
+    mine = [c for c in table if c['arm'] == arm and runs.get(c['name'])]
+    readable = [c for c in mine if NOT not in runs[c['name']]['labels']]
     shares = [(c['grade'].get('cost') or {}).get('stage_share') for c in readable]
-    repairs = [c['name'] for c in readable if REPAIR in runs[c['name']]['labels']]
-    missing = [c['name'] for c, s in zip(readable, shares) if s is None or NOT in runs[c['name']]['labels']]
-    entry = dict(readable=len(readable), median_share=None if missing else mid(shares), repairs=repairs,
-                 missing=missing, label=NOT)
+    repairs = [c['name'] for c in mine if REPAIR in runs[c['name']]['labels']]
+    missing = [c['name'] for c, s in zip(readable, shares) if s is None]
+    entry = dict(readable=len(readable), median_share=None if missing else mid(shares), repairs=repairs, missing=missing,
+                 incomplete=[c['name'] for c in mine if c not in readable], label=NOT)
     if not missing and len(readable) >= 10 and entry['median_share'] >= 0.10 and not repairs:
         upper, needed = zero_bound(len(readable))
         entry.update(label=f'Cost confirmed, repair not seen in {len(readable)} runs', note=(
@@ -265,22 +270,20 @@ def predictions(table, result):
     reviewed = lambda c: (c['grade'].get('stage') or {}).get('reviewed') if c['verdict'] else None  # graded and proved
     features = ('F10', 'F11')
     return dict(
-        P1={arm: bounds([c['checks'] for c in pick(arm=arm)], lambda n: n >= 22) for arm in ('A', 'D', 'H')},
+        P1={arm: bounds(lambda n: n >= 22, [c['checks'] for c in pick(arm=arm)]) for arm in ('A', 'D', 'H')},
         P2={e: geomean(e, 'H vs A cost', lambda g, e=e: g >= (2.0 if e == 'claude' else 2.5)) for e in ENGINES},
         P3={e: geomean(e, 'D vs A cost', lambda g, e=e: 1.4 <= g <= 2.6 if e == 'claude' else 2.0 <= g <= 4.0)
             for e in ENGINES},
-        P4=dict(claude_reviews=bounds([reviewed(c) for c in pick(engine='claude', arm='D')], lambda n: n >= 10),
-                codex_reviews=bounds([reviewed(c) for c in pick(engine='codex', arm='D')], lambda n: 2 <= n <= 6),
-                claude_repairs=bounds([repaired(c) for c in pick(engine='claude', arm='D')], lambda n: n <= 2)),
-        P5={arm: bounds([c['outcomes'] and c['outcomes'].get('malformed-json')
-                         for c in pick(engine='claude', arm=arm, task=features)], test)
+        P4=dict(claude_reviews=bounds(lambda n: n >= 10, [reviewed(c) for c in pick(engine='claude', arm='D')]),
+                codex_reviews=bounds(lambda n: 2 <= n <= 6, [reviewed(c) for c in pick(engine='codex', arm='D')]),
+                claude_repairs=bounds(lambda n: n <= 2, [repaired(c) for c in pick(engine='claude', arm='D')])),
+        P5={arm: bounds(test, [c['outcomes'] and c['outcomes'].get('malformed-json')
+                               for c in pick(engine='claude', arm=arm, task=features)])
             for arm, test in (('A', lambda n: n >= 7), ('D', lambda n: n <= 6))},
         P6=dict(input={e: geomean(e, 'HL vs H lean', lambda g: g <= 0.7) for e in ENGINES},
-                checks=NOT if any(c['all_checks'] is None for c in pick(arm=('H', 'HL'), task=features)) else
-                sum(c['all_checks'] for c in pick(arm='HL', task=features))
-                >= sum(c['all_checks'] for c in pick(arm='H', task=features)) - 1),
-        P7=bounds([c['grade'].get('coupling') if c['verdict'] else None for c in pick(arm='H', task=features)],
-                  lambda n: n >= 12))
+                checks=bounds(lambda hl, h: hl >= h - 1, *([c['all_checks'] for c in pick(arm=arm, task=features)]
+                                                          for arm in ('HL', 'H')))),
+        P7=bounds(lambda n: n >= 12, [c['grade'].get('coupling') if c['verdict'] else None for c in pick(arm='H', task=features)]))
 
 
 def text(result):
@@ -292,7 +295,7 @@ def text(result):
                   for key, entry in found['labels'].items()]
         lines += [f'{name}: {", ".join(run["labels"])} {json.dumps(run["changes"])}' for name, run in found['stages'].items()
                   if run['labels']]
-        lines += [f'fault {c["name"]}: {f["reason"]} login={f["login"]} input={(f["usage"] or {}).get("input_tokens")} '
+        lines += [f'fault {c["name"]}: {f["reason"]} account={f["account"]} input={(f["usage"] or {}).get("input_tokens")} '
                   f'output={(f["usage"] or {}).get("output_tokens")}' for c in found['cells'] for f in c['faults']]
         lines += [f'assessor {c["name"]}: ' + (f'complete={c["grade"]["assessment"]["complete"]} severe='
                   f'{c["grade"]["assessment"]["severe"]}' if 'assessment' in c['grade'] else 'no valid verdict') +

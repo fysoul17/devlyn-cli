@@ -144,18 +144,13 @@ def outcomes(tree, task, name):
     return found
 
 
-def cost(out, plan, verdict, reviews):
-    """Input after the last product edit, and the review stage's input: the reviewers' own input plus the owner calls
-    that launched them and read their results, each counted once. A missing part leaves the value None. A call is
-    timed by when it was issued (records), so the call that made the last edit is not after it."""
-    threads, trace = records.codex_threads(out), records.traced(out)
-    calls = [(c['t'], c['input']) for c in records.claude_calls(out)] + [
-        (c['t'], c['input']) for thread in threads.values() for c in thread['calls']] + [
-        (c['t'], c['input']) for s in trace['sessions'] for c in s['calls'] if c['thread'] not in threads]
+def cost(out, verdict, reviews):
+    """Input after the last product edit, each call timed by when it was requested (a Codex inference's start; a Claude
+    call's first record), and the review stage's input: the reviewer sessions' own (DESIGN "Cost"). A missing part
+    leaves the value None."""
+    calls = [(c['t'], c['input']) for c in records.claude_calls(out)] + [(c['t'], c['input']) for c in records.traced(out)['calls']]
     edit, total = last_edit(manifests(out)), verdict['usage']['input_tokens']
-    owner_calls = {(r[f'{k}_call'], r[f'{k}_input']) for r in reviews for k in ('launch', 'read')}
-    stage = (None if any(None in pair for pair in owner_calls) or any(r['input'] is None for r in reviews) else
-             sum(r['input'] for r in reviews) + sum(i for _, i in owner_calls))
+    stage = None if any(r['input'] is None for r in reviews) else sum(r['input'] for r in reviews)
     after = None if edit is None or total is None or any(None in c for c in calls) else sum(i for t, i in calls if t > edit)
     return dict(last_edit=edit, after_edit_input=after, stage_input=stage,
                 stage_share=None if stage is None or not total else stage / total)
@@ -213,7 +208,8 @@ def candidates(cells_path):
     for cell, items in found.items():
         for item in items:
             if item['id'] not in labels.get(cell, {}):
-                print(f'=== {cell} {item["kind"]} {item["id"]}\n{item["text"][:1500]}\n')
+                print(f'=== {cell} {item["kind"]} {item["id"]}\n' + ''.join(
+                    f'{key}:\n{item[key]}\n' for key in ('launch', 'prompt', 'answer') if item[key]))
 
 
 def grade(cells_path):
@@ -238,7 +234,7 @@ def grade(cells_path):
         if all(c['id'] in marks for c in found):
             reviews = [c for c in found if marks[c['id']] is True]
             first = min((c['t'] for c in reviews), default=None)
-            item('cost', lambda: cost(out, plan, verdict, reviews))
+            item('cost', lambda: cost(out, verdict, reviews))
             item('stage', lambda: dict(reviewed=bool(reviews), first=first, copy=None if first is None or verdict[
                 'watcher']['errors'] or not verdict['tree']['checkout'] else cut(manifests(out), first)))
             if result['stage']['copy'] is not None:

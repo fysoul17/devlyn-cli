@@ -1,10 +1,14 @@
 """Pure-logic tests of 0268: python3 -m pytest test_0268.py. No Docker, no model."""
+from compression import zstd
 import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
+import struct
+import subprocess
 import threading
+import types
 
 import pytest
 
@@ -74,37 +78,126 @@ def test_claude_usage_envelope_plus_separate_session(tmp_path):
     assert (found['input_tokens'], found['output_tokens'], found['gaps']) == (137, 10, [])
 
 
+STAMP = lambda s: f'2026-12-16T00:00:{s:02d}Z'
+COUNT = lambda s, i, o: {'type': 'event_msg', 'timestamp': STAMP(s), 'payload': {
+    'type': 'token_count', 'info': {'total_token_usage': {'input_tokens': i, 'output_tokens': o}}}}
+
+
 def codex_cell(tmp_path, owner='O'):
-    stamp = lambda s: f'2026-12-16T00:00:{s:02d}Z'
-    count = lambda s, i, o: {'type': 'event_msg', 'timestamp': stamp(s), 'payload': {
-        'type': 'token_count', 'info': {'total_token_usage': {'input_tokens': i, 'output_tokens': o}}}}
+    """Rollouts of the owner O and its spawned child C; their counts are not what the cell counts (the trace is)."""
     jsonl(tmp_path / 'run/stdout', [{'type': 'thread.started', 'thread_id': owner}])
     jsonl(tmp_path / 'home/.codex/sessions/o.jsonl', [
-        {'type': 'session_meta', 'timestamp': stamp(0), 'payload': {'id': 'O', 'timestamp': stamp(0), 'source': 'exec'}},
-        {'type': 'turn_context', 'timestamp': stamp(1), 'payload': {'model': 'gpt-6.3-astra', 'effort': 'xhigh'}},
-        count(2, 100, 10), count(3, 250, 30)])
+        {'type': 'session_meta', 'timestamp': STAMP(0), 'payload': {'id': 'O', 'timestamp': STAMP(0), 'source': 'exec'}},
+        {'type': 'turn_context', 'timestamp': STAMP(1), 'payload': {'model': 'gpt-6.3-astra', 'effort': 'xhigh'}},
+        {'type': 'response_item', 'timestamp': STAMP(2), 'payload': {'type': 'function_call', 'name': 'spawn_agent',
+                                                                     'arguments': '{"task_name": "review", "message": "gAAAAABsecret"}'}},
+        COUNT(3, 999, 99)])
     jsonl(tmp_path / 'home/.codex/sessions/c.jsonl', [
-        {'type': 'session_meta', 'timestamp': stamp(4), 'payload': {
-            'id': 'C', 'timestamp': stamp(4), 'forked_from_id': 'O',
+        {'type': 'session_meta', 'timestamp': STAMP(4), 'payload': {
+            'id': 'C', 'timestamp': STAMP(4), 'forked_from_id': 'O',
             'source': {'subagent': {'thread_spawn': {'parent_thread_id': 'O', 'agent_path': '/root/review'}}}}},
-        count(4, 250, 30),  # the parent's history the fork copied
-        {'type': 'event_msg', 'timestamp': stamp(5), 'payload': {'type': 'thread_settings_applied', 'thread_id': 'C'}},
-        count(6, 40, 4)])
+        {'type': 'event_msg', 'timestamp': STAMP(5), 'payload': {'type': 'thread_settings_applied', 'thread_id': 'C'}},
+        {'type': 'event_msg', 'timestamp': STAMP(6), 'payload': {'type': 'task_complete', 'last_agent_message': 'Low: x.'}}])
 
 
-def test_codex_usage_counts_children_without_copied_history(tmp_path):
+def trace_bundle(cell, rollout, calls, schema=2, answer='No findings.', events=()):
+    """A rollout trace bundle of schema 2 (payload files) or 3 (one zstd shard): calls are (thread, input, output,
+    second), output None leaving that inference without a usage record; events are extra (type, fields, payload)."""
+    folder, rows, shard = cell / 'cell/trace' / f'trace-x-{rollout}', [], []
+    (folder / 'payloads').mkdir(parents=True)
+
+    def payload(data):
+        key, blob = f'raw_payload:{len(rows)}', json.dumps(data).encode()
+        if schema == 2:
+            (folder / f'payloads/{len(rows)}.json').write_bytes(blob)
+            return {'path': f'payloads/{len(rows)}.json'}
+        shard.append(struct.pack('<HQ', len(key), len(blob)) + key.encode() + blob)
+        return {'raw_payload_id': key, 'kind': {'type': 'x'}, 'shard': 1}
+
+    def event(second, **data):
+        rows.append(dict(schema_version=schema, seq=len(rows) + 1, rollout_id=rollout, payload=data,
+                         wall_time_unix_ms=records.when(STAMP(second)) * 1000))
+    for thread in dict.fromkeys(c[0] for c in calls):
+        event(calls[0][3], type='thread_started', thread_id=thread)
+    for i, (thread, spent, said, second) in enumerate(calls):
+        event(second, type='inference_started', inference_call_id=f'{rollout}{i}', thread_id=thread, request_payload=payload(
+            {'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'Review the diff.'}]}]}))
+        if said is not None:
+            event(second, type='inference_completed', inference_call_id=f'{rollout}{i}', response_payload=payload(
+                {'token_usage': dict(input_tokens=spent, cached_input_tokens=0, output_tokens=said)}))
+    for kind, fields, data in events:
+        key = 'event_payload' if kind == 'protocol_event_observed' else 'runtime_payload'
+        event(calls[-1][3], type=kind, **fields, **{key: payload(data)})
+    event(calls[-1][3], type='protocol_event_observed', event_type='turn_complete', event_payload=payload(
+        {'type': 'turn_complete', 'last_agent_message': answer}))
+    (folder / 'manifest.json').write_text(json.dumps(dict(schema_version=schema, rollout_id=rollout, raw_event_log='trace.jsonl',
+                                                          payloads_dir='payloads')))
+    jsonl(folder / 'trace.jsonl', rows)
+    if schema == 3:
+        (folder / 'payloads/000001.zst').write_bytes(zstd.compress(b''.join(shard)))
+
+
+@pytest.mark.parametrize('schema', [2, 3])
+def test_codex_usage_is_the_trace_owner_children_and_ephemeral_sessions(tmp_path, schema):
     codex_cell(tmp_path)
+    trace_bundle(tmp_path, 'R', [('O', 100, 10, 1), ('C', 40, 4, 5), ('O', 150, 20, 7)], schema, answer='Done.')
+    trace_bundle(tmp_path, 'E', [('E', 30, 3, 8)], schema)  # an ephemeral codex exec: no rollout
     found = records.usage(tmp_path, dict(engine='codex'))
-    assert (found['input_tokens'], found['output_tokens']) == (290, 34)
-    threads = records.codex_threads(tmp_path)
-    assert threads['C']['parent'] == 'O' and threads['O']['models'] == ['gpt-6.3-astra']
-    [candidate] = records.candidates(tmp_path, dict(engine='codex'))
-    assert (candidate['kind'], candidate['input'], candidate['launch_input']) == ('thread', 40, None)
+    assert (found['input_tokens'], found['output_tokens'], found['gaps']) == (320, 37, [])
+    assert records.codex_threads(tmp_path)['O']['models'] == ['gpt-6.3-astra']
+    thread, session = records.candidates(tmp_path, dict(engine='codex'))
+    assert (thread['kind'], thread['input'], thread['answer']) == ('thread', 40, 'Low: x.')
+    assert 'unavailable: the task text is encrypted' in thread['prompt'] and 'gAAAAA' not in thread['launch']
+    assert (session['kind'], session['input'], session['prompt'], session['answer']) == ('session', 30, 'Review the diff.', 'No findings.')
+    records.reduce(tmp_path)
+    assert not list((tmp_path / 'cell/trace').iterdir())
+    assert records.usage(tmp_path, dict(engine='codex')) == found
 
 
-def test_codex_usage_missing_owner_is_a_gap(tmp_path):
+def test_codex_usage_missing_owner_or_untraced_rollout_is_a_gap(tmp_path):
     codex_cell(tmp_path, owner='X')
-    assert records.usage(tmp_path, dict(engine='codex'))['input_tokens'] is None
+    trace_bundle(tmp_path, 'R', [('O', 100, 10, 1), ('X', 1, 1, 2)])  # C has a rollout and no trace
+    found = records.usage(tmp_path, dict(engine='codex'))
+    assert found['input_tokens'] is None and found['gaps'] == ['codex thread C has a rollout but no trace']
+
+
+def test_unread_bundles_and_unfinished_inferences_are_gaps_and_unread_bundles_stay(tmp_path):
+    codex_cell(tmp_path)
+    trace_bundle(tmp_path, 'R', [('O', 100, 10, 1), ('C', 5, 1, 1), ('O', 90, None, 2)])  # the last never completed
+    for name, manifest, log in (('trace-x-S', {'schema_version': 9}, 'x'), ('trace-x-T', {'schema_version': 3, 'raw_event_log': 't'}, '')):
+        (tmp_path / 'cell/trace' / name).mkdir()
+        (tmp_path / 'cell/trace' / name / 'manifest.json').write_text(json.dumps(manifest))
+        (tmp_path / 'cell/trace' / name / 't').write_text(log)
+    found = records.usage(tmp_path, dict(engine='codex'))
+    assert found['input_tokens'] is None and len(found['gaps']) == 3
+    assert 'has no completed usage record' in found['gaps'][0] and "ValueError('no events')" in found['gaps'][2]
+    records.reduce(tmp_path)
+    assert sorted(p.name for p in (tmp_path / 'cell/trace').iterdir()) == ['trace-x-S', 'trace-x-T']
+    assert records.usage(tmp_path, dict(engine='codex')) == found
+
+
+def test_claude_without_a_transcript_is_a_gap_and_a_launch_without_a_session_is_nothing(tmp_path):
+    codex_cell(tmp_path)
+    trace_bundle(tmp_path, 'R', [('O', 100, 10, 1), ('C', 5, 1, 1)], events=[
+        ('tool_call_runtime_started', {}, {'command': ['/bin/sh', '-lc', 'codex exec -s read-only review']}),
+        ('tool_call_runtime_started', {}, {'command': ['/bin/sh', '-lc', "git diff | claude -p --tools '' x"]})])
+    plan = dict(engine='codex')
+    assert records.usage(tmp_path, plan)['gaps'] == [] and records.candidates(tmp_path, plan)[1:] == []
+    trace_bundle(tmp_path, 'Q', [('Q', 1, 1, 2)], events=[('tool_call_runtime_started', {}, {'command': [
+        '/bin/sh', '-lc', "git diff | claude --tools '' --no-session-persistence -p x"]})])
+    jsonl(tmp_path / 'home/.claude/projects/p/T.jsonl', [{'type': 'assistant', 'sessionId': 'T', 'timestamp': STAMP(3), 'message': {
+        'id': 'm', 'model': 'claude-opus-5-5', 'usage': {'input_tokens': 5}, 'stop_reason': 'end_turn', 'content': [
+            {'type': 'tool_use', 'id': 'b', 'name': 'Bash', 'input': {'command': "subprocess.run(['claude', '--no-session-persistence', '-p'])"}}]}}])
+    gaps = records.usage(tmp_path, plan)['gaps']
+    assert len(gaps) == 2 and all(g.startswith('claude started without a transcript') for g in gaps)
+
+
+@pytest.mark.parametrize('text,invisible', [
+    ("claude --no-session-persistence -p 'x'", True), ("claude -p --tools '' --no-session-persistence --bare", True),
+    ("['claude', '-p', '--no-session-persistence']", True), ("claude -p 'x'", False),
+    ("claude -p x; echo --no-session-persistence", False), ('codex exec --ephemeral review', False)])
+def test_invisible_claude_pattern(text, invisible):
+    assert bool(records.INVISIBLE.search(text)) is invisible
 
 
 def manifest(at, files=(), deleted=()):
@@ -165,6 +258,7 @@ def test_difference_seen_boundary(fails, label):
     assert found['label'] == label and found['outcomes_tested'] == 1
     table[0]['outcomes'] = {'public': None}
     assert decide.differences(table, 'D', 'A')['label'] == decide.NOT
+    assert decide.differences(table, 'D', 'A')['outcomes_tested'] == 0  # computed tests only
 
 
 def stage_cell(before, after, causes_named=None):
@@ -225,200 +319,149 @@ def test_lean_missing_grading_is_not_decided():
 
 
 def test_bounds_decide_only_when_missing_cannot_matter():
-    assert decide.bounds([True] * 22 + [None, False], lambda n: n >= 22) is True
-    assert decide.bounds([True] * 21 + [None, False], lambda n: n >= 22) == decide.NOT
-    assert decide.bounds([True] * 20 + [None, False, False, False], lambda n: n >= 22) is False
+    assert decide.bounds(lambda n: n >= 22, [True] * 22 + [None, False]) is True
+    assert decide.bounds(lambda n: n >= 22, [True] * 21 + [None, False]) == decide.NOT
+    assert decide.bounds(lambda n: n >= 22, [True] * 20 + [None, False, False, False]) is False
 
 
-STAMP = lambda s: f'2026-12-16T00:00:{s:02d}Z'
-ITEM = lambda s, **p: {'type': 'response_item', 'timestamp': STAMP(s), 'payload': p}
-COUNT = lambda s, i, o: {'type': 'event_msg', 'timestamp': STAMP(s), 'payload': {
-    'type': 'token_count', 'info': {'total_token_usage': {'input_tokens': i, 'output_tokens': o}}}}
+def test_p6_checks_decide_when_every_completion_agrees():
+    hl, h = [True] * 15 + [None], [True] * 16
+    assert decide.bounds(lambda a, b: a >= b - 1, hl, h) is True
+    assert decide.bounds(lambda a, b: a >= b - 1, [True] * 14 + [None, None], h) == decide.NOT
 
 
-def codex_owner(cell, rows):
-    jsonl(cell / 'run/stdout', [{'type': 'thread.started', 'thread_id': 'O'}])
-    jsonl(cell / 'home/.codex/sessions/o.jsonl', [
-        {'type': 'session_meta', 'timestamp': STAMP(0), 'payload': {'id': 'O', 'timestamp': STAMP(0), 'source': 'exec'}}, *rows])
+def test_stage_input_is_the_reviewers_own_and_after_edit_by_request_time(grade, tmp_path):
+    codex_cell(tmp_path)
+    trace_bundle(tmp_path, 'R', [('O', 100, 10, 1), ('C', 40, 4, 5), ('O', 150, 20, 7)])
+    (tmp_path / 'copies/0').mkdir(parents=True)
+    (tmp_path / 'copies/1').mkdir()
+    (tmp_path / 'copies/0/manifest.json').write_text(json.dumps(manifest(0)))
+    (tmp_path / 'copies/1/manifest.json').write_text(json.dumps(manifest(9, [('a', records.when(STAMP(6)))])))
+    found = grade.cost(tmp_path, dict(usage=dict(input_tokens=290)), [dict(input=40)])
+    assert (found['stage_input'], found['after_edit_input']) == (40, 150)
+    assert grade.cost(tmp_path, dict(usage=dict(input_tokens=290)), [dict(input=40), dict(input=None)])['stage_input'] is None
 
 
-def trace_bundle(cell, rollout, at, calls, answer='No findings.'):
-    """A schema 2 rollout trace of one thread started at second `at`: calls are (input, output, second)."""
-    folder, rows, n = cell / 'cell/trace' / f'trace-x-{rollout}', [], [0]
-    (folder / 'payloads').mkdir(parents=True)
-
-    def payload(data):
-        n[0] += 1
-        (folder / f'payloads/{n[0]}.json').write_text(json.dumps(data))
-        return {'path': f'payloads/{n[0]}.json'}
-
-    def event(second, **data):
-        rows.append(dict(schema_version=2, seq=len(rows) + 1, rollout_id=rollout, payload=data,
-                         wall_time_unix_ms=records.when(STAMP(second)) * 1000))
-    event(at, type='rollout_started')
-    event(at, type='thread_started', thread_id=rollout, agent_path='/root')
-    for i, (spent, said, second) in enumerate(calls):
-        event(second, type='inference_started', inference_call_id=f'i{i}', thread_id=rollout, model='m', request_payload=payload(
-            {'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'Review the diff.'}]}]}))
-        event(second, type='inference_completed', inference_call_id=f'i{i}', response_payload=payload({'token_usage': dict(
-            input_tokens=spent, cached_input_tokens=0, cache_write_input_tokens=0, output_tokens=said, reasoning_output_tokens=0)}))
-    event(at + 1, type='protocol_event_observed', event_type='turn_complete',
-          event_payload=payload({'type': 'task_complete', 'last_agent_message': answer}))
-    event(at + 1, type='thread_ended', thread_id=rollout, status='completed')
-    event(at + 1, type='rollout_ended', status='completed')
-    event(at + 1, type='recording_completed')
-    (folder / 'manifest.json').write_text(json.dumps(dict(schema_version=2, rollout_id=rollout, raw_event_log='trace.jsonl')))
-    (folder / 'trace.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
-
-
-def test_ephemeral_session_counts_and_the_reduced_trace_reads_the_same(tmp_path):
-    codex_owner(tmp_path, [ITEM(1, type='custom_tool_call', call_id='k1', input='codex exec --ephemeral "review"'),
-                           ITEM(9, type='custom_tool_call_output', call_id='k1', output='No findings.'),
-                           COUNT(9, 100, 10), ITEM(10, type='reasoning'), COUNT(11, 250, 30)])
-    trace_bundle(tmp_path, 'E', 2, [(40, 4, 3)])
-    plan = dict(engine='codex')
-    found, before = records.usage(tmp_path, plan), records.candidates(tmp_path, plan)
-    assert (found['input_tokens'], found['output_tokens'], found['gaps']) == (290, 34, [])
-    assert [(c['kind'], c['input'], c['launch_input'], c['read_input']) for c in before] == [('session', 40, 100, 150)]
-    assert records.codex_threads(tmp_path)['O']['calls'][0]['t'] == records.when(STAMP(1))  # issued, not counted, at 1
-    records.reduce(tmp_path)
-    assert not (tmp_path / 'cell/trace').exists()
-    assert records.usage(tmp_path, plan) == found and records.candidates(tmp_path, plan) == before
-
-
-def test_launch_without_a_session_is_a_gap_and_a_candidate(tmp_path):
-    codex_owner(tmp_path, [
-        ITEM(1, type='custom_tool_call', call_id='k1', input='codex exec --help'),
-        ITEM(2, type='custom_tool_call_output', call_id='k1', output='usage'),
-        ITEM(3, type='function_call', call_id='k2', arguments='{"cmd": "codex exec -s read-only review"}'),
-        ITEM(4, type='function_call_output', call_id='k2', output='exec_command failed: CreateProcess { message: "Rejected('),
-        ITEM(5, type='custom_tool_call', call_id='k3', input="subprocess.run(['claude', '-p', prompt])"),
-        ITEM(6, type='custom_tool_call_output', call_id='k3', output=''), COUNT(7, 100, 10)])
-    found = records.usage(tmp_path, dict(engine='codex'))
-    assert found['input_tokens'] is None and len(found['gaps']) == 1 and "['claude', '-p'" in found['gaps'][0]
-    assert [(c['kind'], c['input']) for c in records.candidates(tmp_path, dict(engine='codex'))] == [('launch', None)]
-
-
-@pytest.mark.parametrize('text,launch', [
-    ('bash "$DEVLYN_SHARED_DIR/codex-monitored.sh" -C /cell/work -s read-only', True),
-    ("subprocess.run(['bash', str(shared/'codex-monitored.sh'), '-C', '/cell/work'])", True),
-    ('cat /x/_shared/codex-monitored.sh | head -50', False), ('codex review --help | head', False),
-    ("{ git diff; } | claude -p --tools ''", True), ('command -v codex && codex --version', False)])
-def test_launch_pattern(text, launch):
-    assert bool(records.LAUNCH.search(text)) is launch
-
-
-def test_unreadable_trace_is_a_gap(tmp_path):
-    codex_owner(tmp_path, [COUNT(1, 100, 10)])
-    (tmp_path / 'cell/trace/trace-x-E').mkdir(parents=True)
-    (tmp_path / 'cell/trace/trace-x-E/manifest.json').write_text('{"schema_version": 9}')
-    found = records.usage(tmp_path, dict(engine='codex'))
-    assert found['input_tokens'] is None and 'unreadable trace' in found['gaps'][0]
-
-
-def test_review_read_by_the_first_call_after_its_delivery(tmp_path):
-    encrypted = json.dumps({'task_name': 'review', 'message': 'gAAAAABsecret'})
-    codex_owner(tmp_path, [
-        ITEM(1, type='function_call', name='spawn_agent', call_id='s', arguments=encrypted), COUNT(2, 100, 10),
-        ITEM(3, type='reasoning'), COUNT(6, 200, 20),  # issued before the review arrived, counted after it ended
-        ITEM(7, type='agent_message', author='/root/review', content=[{'type': 'input_text', 'text': 'Payload:\nLow: x.'}]),
-        ITEM(8, type='reasoning'), COUNT(9, 350, 30)])
-    jsonl(tmp_path / 'home/.codex/sessions/c.jsonl', [
-        {'type': 'session_meta', 'timestamp': STAMP(1), 'payload': {'id': 'C', 'timestamp': STAMP(1), 'source': {
-            'subagent': {'thread_spawn': {'parent_thread_id': 'O', 'agent_path': '/root/review'}}}}},
-        {'type': 'event_msg', 'timestamp': STAMP(5), 'payload': {'type': 'task_complete', 'last_agent_message': 'Low: x.'}},
-        COUNT(5, 40, 4)])
-    [review] = records.candidates(tmp_path, dict(engine='codex'))
-    assert (review['launch_input'], review['read_input']) == (100, 150)
-    assert 'unavailable: the task text is encrypted' in review['text'] and 'gAAAAA' not in review['text']
-    assert review['text'].endswith('--- final answer\nLow: x.')
-
-
-def test_background_agent_read_after_its_notification(tmp_path):
+def test_candidate_fields_are_bounded_each_on_its_own(tmp_path):
     jsonl(tmp_path / 'run/stdout', [{'type': 'system', 'subtype': 'init', 'session_id': 'S'}])
-    said = lambda s, mid, content, agent=None, spent=10: {
-        'type': 'assistant', 'sessionId': 'S', 'agentId': agent, 'timestamp': STAMP(s), 'message': {
-            'id': mid, 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'content': content,
-            'usage': {'input_tokens': spent, 'output_tokens': 1}}}
-    told = lambda s, content, result=None: {'type': 'user', 'sessionId': 'S', 'timestamp': STAMP(s),
-                                            'message': {'role': 'user', 'content': content}, 'toolUseResult': result}
-    projects = tmp_path / 'home/.claude/projects/p'
-    jsonl(projects / 'S.jsonl', [
-        said(1, 'm1', [{'type': 'tool_use', 'id': 'T', 'name': 'Agent', 'input': {'prompt': 'Review it.'}}], spent=100),
-        told(2, [{'type': 'tool_result', 'tool_use_id': 'T', 'content': 'Async agent launched'}], {'agentId': 'a1'}),
-        said(3, 'm2', [{'type': 'text', 'text': 'Waiting.'}], spent=200),
-        told(5, '<task-notification><result>Fine.\nNo HIGH.</result></task-notification>'),
-        said(6, 'm3', [{'type': 'text', 'text': 'Done.'}], spent=300)])
-    jsonl(projects / 'S/subagents/agent-a1.jsonl', [said(4, 'm9', [{'type': 'text', 'text': 'Fine.\nNo HIGH.'}], 'a1', 50)])
+    said = lambda s, mid, content, agent=None: {'type': 'assistant', 'sessionId': 'S', 'agentId': agent, 'timestamp': STAMP(s),
+                                                'message': {'id': mid, 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn',
+                                                            'content': content, 'usage': {'input_tokens': 50}}}
+    jsonl(tmp_path / 'home/.claude/projects/p/S.jsonl', [
+        said(1, 'm1', [{'type': 'tool_use', 'id': 'T', 'name': 'Agent', 'input': {'description': 'review', 'prompt': 'P' * 5000}}]),
+        {'type': 'user', 'sessionId': 'S', 'timestamp': STAMP(2), 'toolUseResult': {'agentId': 'a1'}, 'message': {
+            'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'T', 'content': 'Async agent launched'}]}}])
+    jsonl(tmp_path / 'home/.claude/projects/p/S/subagents/agent-a1.jsonl', [said(3, 'm9', [{'type': 'text', 'text': 'A' * 5000 + 'END'}], 'a1')])
     [review] = records.candidates(tmp_path, dict(engine='claude'))
-    assert (review['kind'], review['input'], review['launch_input'], review['read_input']) == ('agent', 50, 100, 300)
+    assert (review['kind'], review['input'], review['launch']) == ('agent', 50, '{"description": "review"}')
+    assert review['prompt'].startswith('P' * 1500) and review['answer'].endswith('END') and len(review['answer']) < 3100
+
+
+def fault_cell(tmp_path, result=None, owner=True, watcher=True):
+    """A cell folder as an attempt left it: result.json, the owner in the stream, watcher.json."""
+    out = tmp_path / 'output' / 'c1'
+    (out / 'run').mkdir(parents=True)
+    (out / 'plan.json').write_text(json.dumps(dict(engine='codex')))
+    jsonl(out / 'run/stdout', [{'type': 'thread.started', 'thread_id': 'O'}] if owner else [])
+    if result is not None:
+        (out / 'run/result.json').write_text(json.dumps(result))
+    if watcher:
+        (out / 'watcher.json').write_text('{}')
+    return out
+
+
+@pytest.mark.parametrize('message,why', [
+    ('You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage', True),
+    ('unexpected status 503 Service Unavailable', False)])
+def test_an_ephemeral_reviewer_error_is_a_fault(tmp_path, message, why):
+    out = fault_cell(tmp_path, dict(owner_status='EXITED_0', teardown='CLEAN'))
+    trace_bundle(out, 'E', [('E', 5, 1, 1)], events=[('protocol_event_observed', {'event_type': 'error'},
+                                                     {'type': 'error', 'message': message})])
+    assert run.fault(out)[1] is why and run.fault(out)[0].startswith('account' if why else 'API outage')
+
+
+@pytest.mark.parametrize('result,owner,watcher', [
+    (dict(owner_status='EXITED_0', teardown='FAILED'), True, True), (dict(owner_status=None, teardown='CLEAN'), True, True),
+    (dict(owner_status='EXITED_1', teardown='CLEAN'), False, True), (None, True, False)])
+def test_not_a_finished_run_with_a_clean_teardown_is_a_fault(tmp_path, result, owner, watcher):
+    why = run.fault(fault_cell(tmp_path, result, owner, watcher))
+    assert why[0].startswith('not a finished owner run with a clean teardown') and why[1] is False
+    assert run.fault(fault_cell(tmp_path / 'y', dict(owner_status='HANG_TIMEOUT', teardown='CLEAN'))) is None
+
+
+def test_a_failed_account_request_is_an_account_fault_and_its_copy_goes(tmp_path, monkeypatch):
+    (tmp_path / 'output').mkdir()
+    monkeypatch.setattr(run, 'prepare_cell', lambda *args: (tmp_path / 'output/c1', {}))
+    monkeypatch.setattr(run.prior, 'snapshot_auth', lambda runtime: (_ for _ in ()).throw(TimeoutError('read timed out')))
+    with pytest.raises(run.Login, match='TimeoutError: read timed out'):
+        run.attempt(dict(output=str(tmp_path / 'output'), scratch=str(tmp_path)), 'c1', 'D4', 'A', 'codex')
+    assert not list(tmp_path.glob('auth-*'))
 
 
 def fault_runtime(tmp_path, monkeypatch, steps):
-    (tmp_path / 'output').mkdir()
+    """attempt() replaced: each step raises its exception, or leaves a finished owner run with a clean teardown."""
+    (tmp_path / 'output').mkdir(exist_ok=True)
     script = iter(steps)
 
     def attempt(runtime, name, task, arm, engine):
-        out = tmp_path / 'output' / name
-        out.mkdir()
-        (out / 'plan.json').write_text('{}')
+        out = fault_cell(tmp_path, dict(owner_status='EXITED_0', teardown='CLEAN'))
         step = next(script)
         if step:
             raise step
-        return out, {}, dict(owner_status='EXITED_0')
-    real = run.fault
     monkeypatch.setattr(run, 'attempt', attempt)
-    monkeypatch.setattr(run, 'fault', lambda out, record, error=None: real(out, record, error) if error else None)
     monkeypatch.setattr(run, 'grade', lambda out, plan, runtime: dict(status='GRADED'))
-    monkeypatch.setattr(run.records, 'usage', lambda out, plan: dict(input_tokens=7))
+    monkeypatch.setattr(run.prior, 'prune', lambda out: None)
     return dict(output=str(tmp_path / 'output'))
 
 
-def test_account_fault_stops_and_uses_no_retry_then_restart_continues(tmp_path, monkeypatch):
-    runtime = fault_runtime(tmp_path, monkeypatch, [
-        run.Blocked('Codex login (codex_auth) last renewed 7.7 days ago; limit 7 days'),
-        RuntimeError('c1: hehehe install failed or changed our settings (install.log)'), None])
-    blocked, stop = {}, threading.Event()
-    run.run_cell(runtime, 'c1', 'D4', 'H', 'codex', blocked, stop)
-    out = tmp_path / 'output/c1'
-    assert not out.exists() and stop.is_set() and set(blocked) == {'codex'}
-    assert json.loads((tmp_path / 'output/c1.fault-1/fault.json').read_text())['login'] == 'codex'
-    run.run_cell(runtime, 'c1', 'D4', 'H', 'codex', {}, threading.Event())  # the restart after renewal
-    verdict = json.loads((out / 'verdict.json').read_text())
-    assert verdict['status'] == 'GRADED' and [f['login'] for f in verdict['faults']] == ['codex', None]
-    assert verdict['faults'][1]['usage'] == dict(input_tokens=7)
-
-
-def test_leftover_attempt_is_archived_and_a_second_fault_is_missing(tmp_path, monkeypatch):
-    runtime = fault_runtime(tmp_path, monkeypatch, [OSError('docker create failed')])
-    (tmp_path / 'output/c1').mkdir()  # a killed run's attempt: no owner record
-    run.run_cell(runtime, 'c1', 'D4', 'A', 'claude', {}, threading.Event())
+def test_a_fault_stops_the_run_and_the_next_start_continues(tmp_path, monkeypatch):
+    runtime = fault_runtime(tmp_path, monkeypatch, [run.Login('Codex login (codex_auth) last renewed 7.7 days ago'),
+                                                    OSError('docker create failed'), None])
+    line = run.run_cell(runtime, 'c1', 'D4', 'H', 'codex')
+    assert 'archived as an account fault' in line and 'Renew that login' in line
+    assert 'archived as an other fault' in run.run_cell(runtime, 'c1', 'D4', 'H', 'codex')
+    assert run.run_cell(runtime, 'c1', 'D4', 'H', 'codex') is None
     verdict = json.loads((tmp_path / 'output/c1/verdict.json').read_text())
-    assert verdict['status'] == 'MISSING' and [f['attempt'] for f in verdict['faults']] == ['c1.fault-1', 'c1.fault-2']
+    assert verdict['status'] == 'GRADED' and [f['account'] for f in verdict['faults']] == [True, False]
+    assert verdict['faults'][0]['usage']['input_tokens'] is None  # the owner never ran: nothing to count
 
 
-@pytest.mark.parametrize('error,login', [
-    (lambda: run.Blocked('Claude login token expires in 10s; refresh the host login first'), 'claude'),
-    (lambda: run.Blocked('account check failed: timed out'), 'claude'),
-    (lambda: run.Blocked('Codex login (codex_auth) has no last_refresh'), 'codex'),
-    (lambda: RuntimeError('install failed'), None)])
-def test_fault_names_the_login(tmp_path, error, login):
-    assert run.fault(tmp_path, None, error())[1] == login
+def test_two_faults_not_caused_by_an_account_make_the_cell_missing(tmp_path, monkeypatch):
+    runtime = fault_runtime(tmp_path, monkeypatch, [OSError('a'), run.Login('b'), RuntimeError('c')])
+    for _ in range(3):
+        assert run.run_cell(runtime, 'c1', 'D4', 'A', 'codex')
+    assert run.run_cell(runtime, 'c1', 'D4', 'A', 'codex') is None
+    verdict = json.loads((tmp_path / 'output/c1/verdict.json').read_text())
+    assert verdict['status'] == 'MISSING' and [f['account'] for f in verdict['faults']] == [False, True, False]
 
 
-def test_quota_hit_during_a_completed_run_is_an_account_fault(tmp_path, monkeypatch):
-    monkeypatch.setattr(run.quota, 'classify', lambda out: dict(execution=[dict(
-        fault='limit', kind='codex usage limit', path='home/.codex/sessions/r.jsonl')]))
-    assert run.fault(tmp_path, dict(owner_status='EXITED_0'))[1] == 'codex'
+def test_worker_stops_every_worker_after_a_fault_and_an_empty_queue_never_waits_for_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.shutil, 'disk_usage', lambda path: pytest.fail('looked at the disk'))
+    run.worker(dict(output=str(tmp_path)), [], threading.Lock(), threading.Event(), [])
+    monkeypatch.setattr(run.shutil, 'disk_usage', lambda path: types.SimpleNamespace(free=5 * 2**30))
+    monkeypatch.setattr(run, 'run_cell', lambda runtime, *row: f'{row[0]}: limit')
+    queue, stop, stopped = [['c1', 'D4', 'A', 'codex'], ['c2', 'D4', 'A', 'codex']], threading.Event(), []
+    run.worker(dict(output=str(tmp_path)), queue, threading.Lock(), stop, stopped)
+    assert stopped == ['c1: limit'] and stop.is_set() and queue == [['c2', 'D4', 'A', 'codex']]
 
 
-def test_worker_of_a_blocked_engine_takes_no_cell(tmp_path):
-    queue = [['c1', 'D4', 'A', 'codex']]
-    run.worker(dict(output=str(tmp_path)), 'codex', queue, threading.Lock(), threading.Event(), {'codex': 'limit'}, [])
-    assert queue == [['c1', 'D4', 'A', 'codex']]
+def test_start_refuses_with_a_container_then_cleans_and_archives(tmp_path, monkeypatch):
+    runtime = dict(output=str(tmp_path / 'output'), scratch=str(tmp_path / 'scratch'))
+    unfinished, finished = fault_cell(tmp_path, None), fault_cell(tmp_path / 'f', dict(owner_status='EXITED_0', teardown='CLEAN'))
+    finished.rename(tmp_path / 'output/c2')
+    (tmp_path / 'scratch/auth-c1-1').mkdir(parents=True)
+    (tmp_path / 'scratch/auth-c1-1/codex.json').write_text('{}')
+    mounts = [f'/devlyn-0231-x {tmp_path}/output/c1/cell /var/lib/docker/volumes/v']
+    monkeypatch.setattr(run.subprocess, 'run', lambda argv, **k: subprocess.CompletedProcess(
+        argv, 0, 'id1\n' if argv[1] == 'ps' else '\n'.join(mounts) + '\n', ''))
+    assert '/devlyn-0231-x' in run.start(runtime) and unfinished.exists() and (tmp_path / 'scratch/auth-c1-1').exists()
+    mounts = ['/e1-pg /var/lib/docker/volumes/pg']
+    assert run.start(runtime) is None and not (tmp_path / 'scratch/auth-c1-1').exists()
+    assert sorted(p.name for p in (tmp_path / 'output').iterdir()) == ['c1.fault-1', 'c2']  # c2 is graded at its turn
 
 
-def test_one_run_per_runtime_root(tmp_path):
+def test_one_run_per_runtime_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, 'start', lambda runtime: None)
     (tmp_path / 'output').mkdir()
     runtime, cells = tmp_path / 'runtime.json', tmp_path / 'cells.tsv'
     runtime.write_text(json.dumps(dict(output=str(tmp_path / 'output'))))
@@ -430,7 +473,7 @@ def test_one_run_per_runtime_root(tmp_path):
 
 
 def test_p4_reads_only_measured_cells_and_every_possible_count():
-    assert decide.bounds([None] * 12, lambda n: 2 <= n <= 6) == decide.NOT
+    assert decide.bounds(lambda n: 2 <= n <= 6, [None] * 12) == decide.NOT
     table = [dict(cell(f'd{i}', 'D4', 'D', value=None, checks=None, grade={'stage': {'reviewed': True, 'copy': 1}}),
                   outcomes=None) for i in range(12)]  # unproved: no verdict
     missing = {'missing': ['x']}
@@ -454,8 +497,12 @@ def test_unresolved_stage_reading_is_incomplete():
     found = stage_cell(True, True)
     found['grade'].update(stage_outcomes={'qty': {'result': 'unresolved'}}, final={'qty': {'result': 'pass'}})
     assert decide.stage(found, {}) == dict(changes={}, named={}, incomplete=['qty'], labels=[decide.NOT])
-    table = [cell(f'd{i}', 'D4', 'D', grade={'cost': {'stage_share': 0.15}}) for i in range(10)]
-    assert decide.stage_cost(table, 'D', {c['name']: {'labels': [decide.NOT]} for c in table})['label'] == decide.NOT
+    table = [cell(f'd{i}', 'D4', 'D', grade={'cost': {'stage_share': 0.15}}) for i in range(11)]
+    runs = {c['name']: {'labels': [decide.NOT] if i == 10 else []} for i, c in enumerate(table)}
+    found = decide.stage_cost(table, 'D', runs)
+    assert (found['label'], found['readable'], found['incomplete']) == ('Cost confirmed, repair not seen in 10 runs', 10, ['d10'])
+    runs['d10'] = {'labels': [decide.NOT, 'Stage did useful work']}
+    assert decide.stage_cost(table, 'D', runs)['repairs'] == ['d10']
 
 
 def test_only_a_valid_assessor_verdict_is_an_assessment(grade, tmp_path, monkeypatch):
@@ -486,8 +533,8 @@ def test_coupling_score_with_markdown(grade, tmp_path):
 
 def test_decision_text_prints_fault_usage_and_assessor_verdicts():
     result = dict(predictions={}, engines={'claude': dict(tables={}, labels={}, stages={}, cells=[dict(
-        name='c1', faults=[dict(reason='limit: claude limit result', login='claude', usage=dict(input_tokens=5, output_tokens=1))],
+        name='c1', faults=[dict(reason='limit: claude limit result', account=True, usage=dict(input_tokens=5, output_tokens=1))],
         grade=dict(assessment=dict(complete=True, severe=0), assessment_failures=[{}]))])})
     lines = decide.text(result).splitlines()
-    assert 'fault c1: limit: claude limit result login=claude input=5 output=1' in lines
+    assert 'fault c1: limit: claude limit result account=True input=5 output=1' in lines
     assert 'assessor c1: complete=True severe=0, failed attempts 1' in lines
