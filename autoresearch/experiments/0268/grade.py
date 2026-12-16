@@ -7,7 +7,9 @@ candidates  every review candidate of the graded cells (records.candidates) goes
 (default)   per graded cell, into <cell>/grade.json, each item once: the task's harm witnesses (D4, F10) and the
             malformed-JSON and quantity probes (F10, F11), each twice; costs; hehehe's coupling score (H, HL); for a
             labelled reviewed cell the tree before the first review (DESIGN "The stage inside a run"), graded with the
-            same rows, witnesses and probes twice, and the final tree's rows once more; one blinded assessor.
+            same rows, witnesses and probes twice, and the final tree's rows once more; one blinded assessor. Only
+            a valid assessor verdict is the assessment; any other record is kept under assessment_failures and tried
+            again on the next run. A Codex account fault ends the assessor for this run with one line; the rest goes on.
 """
 import fcntl
 import hashlib
@@ -36,11 +38,11 @@ if __name__ == '__main__':
     os.environ['NX01_0267_RUNTIME'] = str(Path(sys.argv[1]).resolve())  # 0267's judge reads its runtime at import
 judge = load('judge0268', HERE.parent / '0267/results/operator/judge.py')
 run = load('run0268g', HERE / 'run.py')
-records, check, packet, prior, assess = run.records, run.check, run.packet, run.prior, run.prior.assess
+records, check, packet, prior, assess, quota = run.records, run.check, run.packet, run.prior, run.prior.assess, run.quota
 RUNTIME = judge.CONFIG
 ASSESSOR = dict(engine='codex', model='gpt-6-astra', effort='high')
 QTY = HERE / 'probe-qty.js'
-COUPLING = re.compile(r'Final coupling score:\s*\d+(\.\d+)?\s*/\s*10')
+COUPLING = re.compile(r'Final coupling score[*_`:\s]*\d+(\.\d+)?\s*/\s*10')  # Markdown around it allowed
 WITNESSES = {task: [judge.frozen(stem) for stem in judge.HARM if judge.WITNESSES[stem][0] == task] for task in ('D4', 'F10')}
 
 
@@ -144,16 +146,19 @@ def outcomes(tree, task, name):
 
 def cost(out, plan, verdict, reviews):
     """Input after the last product edit, and the review stage's input: the reviewers' own input plus the owner calls
-    that launched them and read their results, each counted once. A missing part leaves the stage input None."""
+    that launched them and read their results, each counted once. A missing part leaves the value None. A call is
+    timed by when it was issued (records), so the call that made the last edit is not after it."""
+    threads, trace = records.codex_threads(out), records.traced(out)
     calls = [(c['t'], c['input']) for c in records.claude_calls(out)] + [
-        (c['t'], c['input']) for thread in records.codex_threads(out).values() for c in thread['calls']]
-    edit = last_edit(manifests(out))
+        (c['t'], c['input']) for thread in threads.values() for c in thread['calls']] + [
+        (c['t'], c['input']) for s in trace['sessions'] for c in s['calls'] if c['thread'] not in threads]
+    edit, total = last_edit(manifests(out)), verdict['usage']['input_tokens']
     owner_calls = {(r[f'{k}_call'], r[f'{k}_input']) for r in reviews for k in ('launch', 'read')}
-    stage = (None if any(None in pair for pair in owner_calls) else
+    stage = (None if any(None in pair for pair in owner_calls) or any(r['input'] is None for r in reviews) else
              sum(r['input'] for r in reviews) + sum(i for _, i in owner_calls))
-    total = verdict['usage']['input_tokens']
-    return dict(last_edit=edit, after_edit_input=None if edit is None else sum(i for t, i in calls if t > edit),
-                stage_input=stage, stage_share=None if stage is None or not total else stage / total)
+    after = None if edit is None or total is None or any(None in c for c in calls) else sum(i for t, i in calls if t > edit)
+    return dict(last_edit=edit, after_edit_input=after, stage_input=stage,
+                stage_share=None if stage is None or not total else stage / total)
 
 
 def coupling(out):
@@ -167,24 +172,28 @@ def coupling(out):
 
 
 def assessment(out):
-    """0267's blinded assessor prompt with one seat, gpt-6-astra high, on a copy of the Codex login removed after."""
-    record = out / 'assessment/codex/result.json'
-    if record.is_file():
-        return json.loads(record.read_text())
+    """0267's blinded assessor prompt with one seat, gpt-6-astra high, on a copy of the Codex login removed after:
+    (its record, an account fault or None). Every attempt's folder is kept as assessment.<n>, one an interrupted run
+    left included."""
+    kept = lambda: out / f'assessment.{len(list(out.glob("assessment.*"))) + 1}'
     if (out / 'assessment').exists():
-        (out / 'assessment').rename(out / f'assessment.partial-{time.time_ns()}')
+        (out / 'assessment').rename(kept())
     data, _, blocked = prior.codex_login(RUNTIME)
     if blocked:
-        raise SystemExit(blocked)
+        return dict(complete=None, error=blocked), blocked
     auth = Path(RUNTIME['scratch']) / f'assess-auth-{time.time_ns()}'
     auth.mkdir(mode=0o700)
     try:
         (auth / 'codex.json').touch(mode=0o600)
         (auth / 'codex.json').write_bytes(data)
         assess.TASKS = dict(assess.TASKS, assessors=[ASSESSOR])
-        return assess.assess(out, dict(RUNTIME, auth=str(auth)))[0]
+        record = assess.assess(out, dict(RUNTIME, auth=str(auth)))[0]
     finally:
         shutil.rmtree(auth, ignore_errors=True)
+    hits = quota.classify(out)['assessment']
+    folder = kept()
+    (out / 'assessment').rename(folder)
+    return dict(record, folder=folder.name), f'{hits[0]["kind"]} ({hits[0]["path"]})' if hits else None
 
 
 def graded(cells_path):
@@ -211,6 +220,7 @@ def grade(cells_path):
     root = Path(RUNTIME['output']).parent
     labels = judge.read(root / 'review-labels.json')
     judge.SCRATCH.mkdir(parents=True, exist_ok=True)
+    stopped = None  # the assessor's account fault: no more assessor runs this time
     for out, plan, verdict in graded(cells_path):
         path, task, name = out / 'grade.json', plan['task'], out.name
         result = judge.read(path)
@@ -238,8 +248,15 @@ def grade(cells_path):
                 item('final_rows', lambda: rows(out / 'snapshot', task))
         else:
             print(f'{name}: review candidates without a label; cost and stage wait for them', flush=True)
-        item('assessment', lambda: assessment(out))
-        print(f'{name}: graded', flush=True)
+        if 'assessment' not in result and stopped is None:
+            found, stopped = assessment(out)
+            result.update({'assessment': found} if isinstance(found.get('complete'), bool) else
+                          {'assessment_failures': result.get('assessment_failures', []) + [found]})
+            run.write(path, result)
+            if stopped:
+                print(f'STOPPED the assessor: Codex account: {stopped}. Renew that login or wait for its limit to '
+                      'reset, then run grade.py again.', flush=True)
+        print(f'{name}: graded' + ('' if 'assessment' in result else ', assessment missing'), flush=True)
 
 
 if __name__ == '__main__':

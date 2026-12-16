@@ -5,8 +5,9 @@ runtime root: stage-causes.json ({"<cell>": {"<check>": true | false}}: the revi
 check's change before the repairing edit) and reproduced.json ({"<cell>": ["<defect key>", ...]}: severe assessor
 findings a program reproduced on that tree; a cell with severe findings and no entry is missing). Writes
 results/decision.json and results/decision.txt. A missing value never counts as a pass or a fail: whatever it touches
-reads "Not decided", with the missing cells named. "All checks" is public checks, hidden rows and scope; P1's "public
-and hidden checks" leaves scope out.
+reads "Not decided", with the missing cells named, and so does a count prediction unless every possible count of the
+missing cells gives the same answer. "Not applicable" is neither a pass nor a failure anywhere. "All checks" is public
+checks, hidden rows and scope; P1's "public and hidden checks" leaves scope out.
 """
 from itertools import combinations
 import json
@@ -75,7 +76,8 @@ def cells(runtime, cells_path):
         name, task, arm, engine = line.split('\t')[:4]
         verdict, grade = read(out / name / 'verdict.json'), read(out / name / 'grade.json') or {}
         cell = dict(name=name, task=task, arm=arm, engine=engine, grade=grade, verdict=None, input=None, checks=None,
-                    all_checks=None, outcomes=None)
+                    all_checks=None, outcomes=None, faults=[json.loads((p / 'fault.json').read_text()) for p in
+                                                            sorted(out.glob(f'{name}.fault-*'))])
         if verdict and verdict['status'] == 'GRADED' and verdict['treatment']['proved']:  # else not a measurement
             checks = verdict['checks']
             first = {'public': checks['public_pass'], **{f'row:{r["id"]}': r['status'] == 'PASS' for r in checks['oracle']}}
@@ -89,10 +91,10 @@ def cells(runtime, cells_path):
 
 
 def bounds(values, test):
-    """A count predicate over values that may be missing: its answer when every filling of the missing ones agrees."""
+    """A count predicate over values that may be missing: its answer when every possible count agrees."""
     known, missing = sum(v is True for v in values), sum(v is None for v in values)
-    low, high = test(known), test(known + missing)
-    return low if low == high else NOT
+    answers = {test(n) for n in range(known, known + missing + 1)}
+    return answers.pop() if len(answers) == 1 else NOT
 
 
 def ratio(table, x, a, tasks):
@@ -119,8 +121,9 @@ def differences(table, x, a):
     for key in keys:
         holding = {c['task'] for c in rows if c['outcomes'] and key in c['outcomes']}
         values = [(c['arm'], c['outcomes'].get(key) if c['outcomes'] else None) for c in rows if c['task'] in holding]
-        if any(v is None for _, v in values):
-            tested[key] = NOT
+        values = [(g, v) for g, v in values if v != 'na']  # not applicable: neither pass nor failure
+        if any(v is None for _, v in values) or {g for g, _ in values} != {x, a}:
+            tested[key] = NOT  # missing, or an arm without an applicable observation
             continue
         count = lambda arm, fail: sum(1 for g, v in values if g == arm and (v is False) == fail)
         tested[key] = fisher(count(x, True), count(x, False), count(a, True), count(a, False))
@@ -132,7 +135,8 @@ def differences(table, x, a):
 def stage(cell, causes):
     """One run's stage reading: each check failing twice on the tree before the first review and passing twice on the
     final tree is a repair, the reverse damage ('na' is no pass); the lead's stage-causes.json says whether the reviewer
-    named it before the repairing edit. None when the run has no graded tree before its first review."""
+    named it before the repairing edit. An unresolved or absent result on either side, or a change without a cause
+    entry, adds "Not decided": the reading is incomplete. None when the run has no graded tree before its first review."""
     grade = cell['grade']
     if cell['verdict'] is None or (grade.get('stage') or {}).get('copy') is None or 'final_rows' not in grade:
         return None
@@ -145,10 +149,12 @@ def stage(cell, causes):
     changes = {k: 'repair' if every(b, False) else 'damage' for k, (b, a) in pairs.items()
                if every(b, False) and every(a, True) or every(b, True) and every(a, False)}
     named = {k: (causes.get(cell['name']) or {}).get(k) for k in changes}
-    if any(v is None for v in named.values()):
-        return dict(changes=changes, named=named, labels=[NOT])
-    found = {(REPAIR if kind == 'repair' else 'stage did damage') if named[k] else UNKNOWN for k, kind in changes.items()}
-    return dict(changes=changes, named=named, labels=sorted(found))
+    incomplete = sorted(k for k, (b, a) in pairs.items() if None in b + a)
+    found = {(REPAIR if kind == 'repair' else 'stage did damage') if named[k] else UNKNOWN
+             for k, kind in changes.items() if named[k] is not None}
+    if incomplete or None in named.values():
+        found.add(NOT)
+    return dict(changes=changes, named=named, incomplete=incomplete, labels=sorted(found))
 
 
 def stage_cost(table, arm, runs):
@@ -176,18 +182,20 @@ def lean(table, reproduced):
     entry = dict(cost=cost, label=NOT, missing=sorted(set(missing)))
     if entry['missing']:
         return entry
-    worse = []
+    worse, undecided = [], []
     for task in TASKS['HL']:
         hl, h = group[(task, 'HL')], group[(task, 'H')]
         if sum(c['all_checks'] for c in hl) < sum(c['all_checks'] for c in h):
             worse.append(f'{task}: fewer runs pass all checks')
         for key in sorted({k for c in hl + h for k in c['outcomes']}):
-            fails = lambda group_: sum(c['outcomes'].get(key) is False for c in group_)
-            if fails(hl) > fails(h):
+            seen = [[c['outcomes'].get(key) for c in g if c['outcomes'].get(key) != 'na'] for g in (hl, h)]
+            if not all(seen) or None in seen[0] + seen[1]:
+                undecided.append(f'{task}: {key}')  # absent, or an arm without an applicable observation
+            elif seen[0].count(False) / len(seen[0]) > seen[1].count(False) / len(seen[1]):
                 worse.append(f'{task}: {key} fails more often')
     defects = lambda arm: {k for c in rows if c['arm'] == arm for k in reproduced.get(c['name'], [])}
-    entry.update(worse=worse, new_defects=sorted(defects('HL') - defects('H')))
-    if cost['geomean'] <= 0.8 and cost['p'] < 0.05 and not worse and not entry['new_defects']:
+    entry.update(worse=worse, undecided=undecided, new_defects=sorted(defects('HL') - defects('H')))
+    if cost['geomean'] <= 0.8 and cost['p'] < 0.05 and not worse and not undecided and not entry['new_defects']:
         entry['label'] = f'Lean version cheaper, loss not seen in {sum(c["arm"] == "HL" for c in rows)}'
     return entry
 
@@ -228,7 +236,10 @@ def decide(runtime, cells_path):
         labels['HL vs H lean'] = lean(mine, reproduced)
         labels['stage runs'] = dict(label=NOT if any(NOT in r['labels'] for r in runs.values() if r) else 'per run', runs={
             name: sorted(n for n, r in runs.items() if r and name in r['labels']) for name in (REPAIR, 'stage did damage', UNKNOWN)})
-        result['engines'][engine] = dict(tables=tables(mine), labels=labels, stages={k: v for k, v in runs.items() if v})
+        result['engines'][engine] = dict(tables=tables(mine), labels=labels, stages={k: v for k, v in runs.items() if v},
+                                         cells=[dict(name=c['name'], faults=c['faults'], grade=dict(
+                                             (k, c['grade'][k]) for k in ('assessment', 'assessment_failures')
+                                             if k in c['grade'])) for c in mine])
     result['predictions'] = predictions(table, result)
     return result
 
@@ -243,13 +254,15 @@ def predictions(table, result):
         return NOT if 'missing' in entry else test(entry['geomean'])
 
     def repaired(c):
-        stage = c['grade'].get('stage')
+        stage = c['grade'].get('stage') if c['verdict'] else None
         if stage is None or stage['reviewed'] and stage['copy'] is None:
-            return None  # unlabelled, or reviewed with no tree before the review
+            return None  # not a measurement, unlabelled, or reviewed with no tree before the review
         run = result['engines'][c['engine']]['stages'].get(c['name'])
-        return False if not stage['reviewed'] else None if run is None or NOT in run['labels'] else REPAIR in run['labels']
+        if not stage['reviewed'] or run is None:
+            return False if not stage['reviewed'] else None
+        return True if REPAIR in run['labels'] else None if NOT in run['labels'] else False
 
-    reviewed = lambda c: (c['grade'].get('stage') or {}).get('reviewed')
+    reviewed = lambda c: (c['grade'].get('stage') or {}).get('reviewed') if c['verdict'] else None  # graded and proved
     features = ('F10', 'F11')
     return dict(
         P1={arm: bounds([c['checks'] for c in pick(arm=arm)], lambda n: n >= 22) for arm in ('A', 'D', 'H')},
@@ -279,6 +292,11 @@ def text(result):
                   for key, entry in found['labels'].items()]
         lines += [f'{name}: {", ".join(run["labels"])} {json.dumps(run["changes"])}' for name, run in found['stages'].items()
                   if run['labels']]
+        lines += [f'fault {c["name"]}: {f["reason"]} login={f["login"]} input={(f["usage"] or {}).get("input_tokens")} '
+                  f'output={(f["usage"] or {}).get("output_tokens")}' for c in found['cells'] for f in c['faults']]
+        lines += [f'assessor {c["name"]}: ' + (f'complete={c["grade"]["assessment"]["complete"]} severe='
+                  f'{c["grade"]["assessment"]["severe"]}' if 'assessment' in c['grade'] else 'no valid verdict') +
+                  f', failed attempts {len(c["grade"].get("assessment_failures", []))}' for c in found['cells'] if c['grade']]
     lines.append('== predictions')
     lines += [f'{key}: {json.dumps(value)}' for key, value in result['predictions'].items()]
     return '\n'.join(lines) + '\n'

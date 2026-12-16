@@ -3,11 +3,14 @@
 Per cell (DESIGN "Launch", "Cells"): a clean home and working tree, the hehehe installer for H and HL, the owner in
 0267's container with a per-cell credential copy, a watcher copying the allowed files every 2 s, then teardown,
 the final tree (0267 locate), usage and proof of treatment (records.py), and the public checks, hidden rows and scope
-under the host-wide check lock. <output>/<cell>/verdict.json is written whole; a cell that has one is skipped. A fault
-(account limit, failed login, API outage, owner never started) is archived as <cell>.fault-<n> and run once more; a
-second fault leaves the cell missing. A file named `stop` in the runtime root ends the run between cells.
+under the host-wide check lock, then the Codex trace reduced (records.reduce). <output>/<cell>/verdict.json is written
+whole; a cell that has one is skipped. A fault (fault()) is archived whole as <cell>.fault-<n>. An account fault ends the
+workers that need that login, with one line naming what to change, and uses no retry; any other fault runs the cell
+once more, and a second one leaves it missing. A restart continues from there. One run.py per runtime root (run.lock);
+a file named `stop` in the runtime root ends the run between cells.
 """
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -21,6 +24,7 @@ import sys
 import threading
 import time
 import tomllib
+import uuid
 
 HERE = Path(__file__).resolve().parent
 
@@ -75,14 +79,17 @@ def install(out, plan, runtime):
     settings = home / ('.codex/config.toml' if engine == 'codex' else '.claude/settings.json')
     parse = tomllib.loads if engine == 'codex' else json.loads
     before = parse(settings.read_text())
-    package = Path(runtime['control']) / 'packages' / plan['arm']
-    done = subprocess.run(['docker', 'run', '--rm', '--network', 'none', '--cap-drop', 'ALL', '--security-opt',
-                           'no-new-privileges', '--env', 'HOME=/home/participant', '--env',
-                           'CODEX_HOME=/home/participant/.codex', '--env', 'DISABLE_AUTOUPDATER=1',
-                           '--mount', f'type=bind,src={home},dst=/home/participant',
-                           '--mount', f'type=bind,src={package},dst=/install,readonly', runtime['image'],
-                           'node', '/install/package/bin/hehehe.mjs', 'install', INSTALL[engine]],
-                          capture_output=True, text=True, timeout=300)
+    package, name = Path(runtime['control']) / 'packages' / plan['arm'], 'devlyn-0268-install-' + uuid.uuid4().hex
+    try:
+        done = subprocess.run(['docker', 'run', '--rm', '--name', name, '--network', 'none', '--cap-drop', 'ALL',
+                               '--security-opt', 'no-new-privileges', '--env', 'HOME=/home/participant', '--env',
+                               'CODEX_HOME=/home/participant/.codex', '--env', 'DISABLE_AUTOUPDATER=1',
+                               '--mount', f'type=bind,src={home},dst=/home/participant',
+                               '--mount', f'type=bind,src={package},dst=/install,readonly', runtime['image'],
+                               'node', '/install/package/bin/hehehe.mjs', 'install', INSTALL[engine]],
+                              capture_output=True, text=True, timeout=300)
+    finally:  # a timed-out client leaves its container running
+        subprocess.run(['docker', 'rm', '-f', name], capture_output=True)
     (out / 'install.log').write_text(f'exit {done.returncode}\n{done.stdout}\n{done.stderr}')
     after = parse(settings.read_text())
     enabled = (after.get('plugins', {}).get(PLUGIN[engine], {}).get('enabled') if engine == 'codex'
@@ -99,7 +106,7 @@ def prepare_cell(runtime, name, task_id, arm, engine):
     out.mkdir(mode=0o700)
     cell_dir, home, harness = out / 'cell', out / 'home', out / 'harness'
     work = cell_dir / 'work'
-    for folder in (cell_dir, out / 'tmp', harness, home / '.codex', home / '.claude'):
+    for folder in (cell_dir, cell_dir / 'trace', out / 'tmp', harness, home / '.codex', home / '.claude'):
         folder.mkdir(parents=True)
     prepare.source(task, runtime, work, prepare.base)  # .devlyn/ excluded from Git's view
     with (work / '.git/info/exclude').open('a') as exclude:
@@ -123,7 +130,7 @@ def prepare_cell(runtime, name, task_id, arm, engine):
     (out / 'prompt.txt').write_text(prompt)
     env = dict(HOME='/home/participant', CODEX_HOME='/home/participant/.codex', DISABLE_AUTOUPDATER='1',
                PYTHONPATH='src:/control/python', GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1',
-               MYPY_CACHE_DIR='/tmp/.mypy_cache', ENABLE_CLAUDEAI_MCP_SERVERS='false')
+               MYPY_CACHE_DIR='/tmp/.mypy_cache', ENABLE_CLAUDEAI_MCP_SERVERS='false', CODEX_ROLLOUT_TRACE_ROOT='/cell/trace')
     plan = dict(name=name, task=task_id, arm=arm, config=engine, engine=engine, model=owner['model'],
                 effort=owner['effort'], skill=SKILLS[task_id] if arm in ('H', 'HL') else None,
                 wall_seconds=prepare.WALL_SECONDS, image=runtime['image'], cell=str(cell_dir), tmp=str(out / 'tmp'),
@@ -193,26 +200,40 @@ class Watcher(threading.Thread):
         return dict(copies=self.n, errors=self.errors)
 
 
-def fault(out, record):
-    """DESIGN "Cells": an account limit, a failed login, an API outage, or an owner that never started. An owner that
-    ran to its end, or that the watchdog stopped, is an outcome."""
+class Blocked(RuntimeError):
+    """A login the cells carry cannot be copied: stale, unreadable, or its account request failed."""
+
+
+class Unsafe(Exception):
+    """A credential copy or a container that cannot be proved gone: never a fault, the run stops."""
+
+
+def fault(out, record, error=None):
+    """DESIGN "Cells": (why, login) when the attempt is a fault, else None. Faults: whatever stopped the attempt before
+    its owner started (error), and an account limit, a failed login or an API outage during it. login names the account
+    of a limit, a stale or rejected login or a failed account request ('claude' or 'codex'), else None. An owner that
+    ran to its end, or that the watchdog stopped, without one of these is an outcome."""
+    if error is not None:
+        text = f'{type(error).__name__}: {error}'
+        return text, ('codex' if 'Codex login' in text else 'claude') if isinstance(error, Blocked) else None
+    hits = quota.classify(out)['execution']
+    if hits:
+        return f'{hits[0]["fault"]}: {hits[0]["kind"]} ({hits[0]["path"]})', hits[0]['kind'].split()[0]
     if records.owner_id(out) is None:
         tail = (out / 'run/stderr').read_text(errors='replace').strip().splitlines()[-1:] if (out / 'run/stderr').is_file() else []
-        return 'the owner did not start' + (f': {tail[0][:300]}' if tail else '')
+        return 'the owner did not start' + (f': {tail[0][:300]}' if tail else ''), None
     if record['owner_status'] == 'HANG_TIMEOUT':
         return None
     events = records.stream(out)
     end = next((e for e in reversed(events) if e.get('type') in ('result', 'turn.completed', 'turn.failed')), {})
     if end.get('type') == 'turn.completed' or (end.get('type') == 'result' and end.get('is_error') is False):
         return None
-    hits = quota.classify(out)['execution']
-    if hits:
-        return f'{hits[0]["fault"]}: {hits[0]["kind"]} ({hits[0]["path"]})'
     status = end.get('api_error_status')  # Claude: an API error ended the owner; a refused request (400) is an outcome
     if end.get('terminal_reason') == 'api_error' and (status is None or status in (401, 403, 429) or status >= 500):
-        return f'Claude API error {status or end.get("api_error")}'
+        return f'Claude API error {status or end.get("api_error")}', (
+            'claude' if status in (401, 403) or 'credential' in str(end.get('api_error')) else None)
     if any(OUTAGE.search(json.dumps(e)) for e in events if e.get('type') in ('error', 'turn.failed')):
-        return 'Codex API outage'
+        return 'Codex API outage', None
     return None
 
 
@@ -242,21 +263,19 @@ def grade(out, plan, runtime):
 
 
 def attempt(runtime, name, task_id, arm, engine):
-    """One attempt: prepare, owner under a per-cell credential copy and the watcher, teardown. Returns (out, plan)."""
-    out, plan = prepare_cell(runtime, name, task_id, arm, engine)
+    """One attempt: prepare, both logins copied, the owner under the watcher, teardown: (out, plan, record)."""
     # A folder name of its own per attempt: Docker Desktop may refuse to mount a path deleted and made again moments
     # before, as a second attempt would make it. cell.run puts its credential copy inside, under scratch/credentials.
     auth = Path(runtime['scratch']) / f'auth-{name}-{time.time_ns()}'
     try:
+        out, plan = prepare_cell(runtime, name, task_id, arm, engine)
         auth.mkdir(mode=0o700)
-        while True:
+        try:
             account, blocked = prior.snapshot_auth(dict(runtime, auth=str(auth)))
-            if not blocked:
-                break
-            if not blocked.startswith('Claude login token'):
-                raise RuntimeError(f'{name}: {blocked}')
-            log(f'{name}: waiting: {blocked}')
-            time.sleep(60)
+        except subprocess.CalledProcessError as exc:
+            raise Blocked(f'Claude login unreadable from the keychain: {exc}') from exc
+        if blocked:
+            raise Blocked(blocked)
         (out / 'account.json').write_text(json.dumps(account))  # fingerprints only
         watcher = Watcher(out, next(t for t in prepare.TASKS['tasks'] if t['id'] == task_id)['allowed'])
         watcher.start()
@@ -267,9 +286,9 @@ def attempt(runtime, name, task_id, arm, engine):
     finally:
         shutil.rmtree(auth, ignore_errors=True)
         if auth.exists():
-            raise RuntimeError(f'{name}: credential copy {auth} not removed')
+            raise Unsafe(f'{name}: credential copy {auth} not removed')
     if record.get('teardown') != 'CLEAN':
-        raise RuntimeError(f'{name}: teardown {record.get("teardown")}: {record.get("teardown_error")}')
+        raise Unsafe(f'{name}: teardown {record.get("teardown")}: {record.get("teardown_error")}')
     return out, plan, record
 
 
@@ -279,43 +298,71 @@ def write(path, record):
     os.replace(temp, path)
 
 
-def run_cell(runtime, name, task_id, arm, engine):
+def archive(out, why):
+    """The one place a fault attempt goes: whole, as <cell>.fault-<n>, with fault.json (reason, login, usage)."""
+    plan = out / 'plan.json'
+    usage = records.usage(out, json.loads(plan.read_text())) if plan.is_file() else None
+    out.mkdir(mode=0o700, exist_ok=True)  # stopped before its folder was made: the record alone
+    (out / 'fault.json').write_text(json.dumps(dict(reason=why[0], login=why[1], usage=usage), indent=2))
+    out.rename(out.with_name(f'{out.name}.fault-{len(list(out.parent.glob(out.name + ".fault-*"))) + 1}'))
+
+
+def finished(out):
+    result = out / 'run/result.json'
+    return result.is_file() and bool(json.loads(result.read_text()).get('owner_status')) and (out / 'watcher.json').is_file()
+
+
+def run_cell(runtime, name, task_id, arm, engine, blocked, stop):
+    """Attempts until a verdict, or until an account fault ends the workers that need that login."""
     out = Path(runtime['output']) / name
-    if (out / 'verdict.json').is_file():
-        return
-    archived = sorted(out.parent.glob(f'{name}.fault-*'))
-    faults = [dict(attempt=p.name, **json.loads((p / 'fault.json').read_text())) for p in archived]
-    if out.exists():
-        result = out / 'run/result.json'
-        if not (result.is_file() and json.loads(result.read_text()).get('owner_status') and (out / 'watcher.json').is_file()):
-            raise RuntimeError(f'{out} exists without a verdict and its owner did not finish: move it aside to rerun')
-        plan, record = json.loads((out / 'plan.json').read_text()), json.loads(result.read_text())
-        log(f'{name}: grading the finished owner again')
-    else:
-        log(f'{name}: start (attempt {len(archived) + 1})')
-        out, plan, record = attempt(runtime, name, task_id, arm, engine)
-    why = fault(out, record)
-    if why:
-        entry = dict(reason=why, owner_status=record['owner_status'], usage=records.usage(out, plan))
-        if len(archived) == 0:
-            (out / 'fault.json').write_text(json.dumps(entry, indent=2))
-            out.rename(out.with_name(f'{name}.fault-1'))
-            log(f'{name}: fault, one more attempt: {why}')
-            return run_cell(runtime, name, task_id, arm, engine)
-        write(out / 'verdict.json', dict(name=name, task=task_id, arm=arm, engine=engine, status='MISSING',
-                                         faults=faults + [dict(attempt=name, **entry)]))
-        log(f'{name}: missing after a second fault: {why}')
-        return
-    verdict = dict(grade(out, plan, runtime), faults=faults)
-    write(out / 'verdict.json', verdict)
-    prior.prune(out)
-    log(f'{name}: {verdict["status"]}' + (f' product_check_pass={verdict["checks"]["product_check_pass"]}'
-                                          if 'checks' in verdict else f' {verdict.get("reason", "")}'))
+    while not (out / 'verdict.json').is_file():
+        if finished(out):
+            plan, record = json.loads((out / 'plan.json').read_text()), json.loads((out / 'run/result.json').read_text())
+            log(f'{name}: grading the finished owner again')
+            why = fault(out, record)
+        elif out.exists():
+            record, why = None, ('an earlier run stopped during this attempt', None)
+        else:
+            log(f'{name}: start')
+            try:
+                out, plan, record = attempt(runtime, name, task_id, arm, engine)
+                why = fault(out, record)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                record, why = None, fault(out, None, exc)
+        if why is None:
+            verdict = dict(grade(out, plan, runtime), faults=faults(out))
+            write(out / 'verdict.json', verdict)
+            prior.prune(out)
+            records.reduce(out)
+            log(f'{name}: {verdict["status"]}' + (f' product_check_pass={verdict["checks"]["product_check_pass"]}'
+                                                  if 'checks' in verdict else f' {verdict.get("reason", "")}'))
+            return
+        archive(out, why)
+        if why[1]:  # no working login: no retry used; a login every cell carries that cannot be copied stops them all
+            blocked[why[1]] = why[0]
+            if record is None:
+                stop.set()
+            log(f'STOPPED {"every" if record is None else why[1]} worker: {why[1]} account: {why[0]}. Renew that login '
+                f'or wait for its limit to reset, then run run.py again; {name} runs again then.')
+            return
+        found = faults(out)
+        if sum(not f['login'] for f in found) >= 2:
+            out.mkdir(mode=0o700)
+            write(out / 'verdict.json', dict(name=name, task=task_id, arm=arm, engine=engine, status='MISSING',
+                                             faults=found))
+            log(f'{name}: missing after a second fault: {why[0]}')
+            return
+        log(f'{name}: fault, one more attempt: {why[0]}')
 
 
-def worker(runtime, queue, lock, stop, failures):
+def faults(out):
+    return [dict(attempt=p.name, **json.loads((p / 'fault.json').read_text())) for p in
+            sorted(out.parent.glob(f'{out.name}.fault-*'), key=lambda p: int(p.name.rsplit('-', 1)[1]))]
+
+
+def worker(runtime, engine, queue, lock, stop, blocked, failures):
     root = Path(runtime['output']).parent
-    while not stop.is_set():
+    while not stop.is_set() and engine not in blocked:
         if (root / 'stop').exists():
             log('stop file found: ending between cells')
             return
@@ -329,7 +376,7 @@ def worker(runtime, queue, lock, stop, failures):
                 return
             row = queue.pop(0)
         try:
-            run_cell(runtime, *row[:4])
+            run_cell(runtime, *row[:4], blocked, stop)
         except Exception as exc:  # an apparatus defect: stop every worker and report it
             failures.append(f'{row[0]}: {type(exc).__name__}: {exc}')
             stop.set()
@@ -337,18 +384,26 @@ def worker(runtime, queue, lock, stop, failures):
 
 def main(runtime_path, cells_path, workers):
     runtime = json.loads(Path(runtime_path).read_text())
-    rows = [line.split('\t') for line in Path(cells_path).read_text().splitlines() if line.strip()]
-    stop, failures = threading.Event(), []
-    queues = {engine: ([r for r in rows if r[3] == engine], threading.Lock()) for engine in OWNERS}
-    threads = [threading.Thread(target=worker, args=(runtime, *queues[e], stop, failures)) for e in OWNERS
-               for _ in range(workers)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    with open(Path(runtime['output']).parent / 'run.lock', 'w') as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('another run.py is running on this runtime root', file=sys.stderr)
+            return 2
+        rows = [line.split('\t') for line in Path(cells_path).read_text().splitlines() if line.strip()]
+        stop, blocked, failures = threading.Event(), {}, []
+        queues = {engine: ([r for r in rows if r[3] == engine], threading.Lock()) for engine in OWNERS}
+        threads = [threading.Thread(target=worker, args=(runtime, e, *queues[e], stop, blocked, failures))
+                   for e in OWNERS for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
     for failure in failures:
         print(f'STOPPED: {failure}', file=sys.stderr)
-    return 2 if failures else 0
+    for login, why in blocked.items():
+        print(f'STOPPED on the {login} login: {why}', file=sys.stderr)
+    return 2 if failures or blocked else 0
 
 
 if __name__ == '__main__':
