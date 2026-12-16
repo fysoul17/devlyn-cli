@@ -29,7 +29,7 @@ def cells(runtime, cells_path):
     for line in Path(cells_path).read_text().splitlines():
         name, task, arm = line.split('\t')[:3]
         verdict, grade = read(out / name / 'verdict.json'), read(out / name / 'grade.json') or {}
-        cell = dict(name=name, task=task, arm=arm, grade=grade, verdict=None, input=None, complete=None, checks=None,
+        cell = dict(name=name, task=task, arm=arm, grade=grade, record=verdict, verdict=None, input=None, complete=None, checks=None,
                     all_checks=None, shares=None, faults=[read(p / 'fault.json') for p in sorted(out.glob(f'{name}.fault-*'))])
         if verdict and verdict['status'] == 'GRADED' and verdict['treatment']['proved']:
             checks, usage, found = verdict['checks'], verdict['usage'], grade.get('breakdown')
@@ -112,15 +112,14 @@ def gap(table, arm):
 
 
 def defects(cell):
-    """DESIGN "Defect shown in run N": what failed twice on the run's final tree (both readings of a check, both
-    passes of a witness, both attempts of a probe), and changes outside scope."""
+    """DESIGN "Defect shown in run N": the same public command, hidden row, witness or probe failing twice on the run's
+    final tree (both readings of the checks, both passes of a witness, both attempts of a probe)."""
     verdict, grade = cell['verdict'], cell['grade']
     if verdict is None or 'rows' not in grade or 'final' not in grade:
         return None
-    checks = verdict['checks']
-    found = ['public checks'] if not checks['public_pass'] and not grade['rows']['public'] else []
-    found += [f'hidden row {r["id"]}' for r in checks['oracle'] if r['status'] == 'FAIL' and grade['rows']['rows'].get(r['id']) == 'FAIL']
-    found += ['outside scope: ' + ', '.join(checks['scope_violations'])] if checks['scope_violations'] else []
+    checks, again = verdict['checks'], grade['rows']
+    found = [f'public check {c}' for c, ok in checks['public'].items() if not ok and again['public'].get(c) is False]
+    found += [f'hidden row {r["id"]}' for r in checks['oracle'] if r['status'] == 'FAIL' and again['rows'].get(r['id']) == 'FAIL']
     return found + [f'{k}: {v["result"]}' for k, v in grade['final'].items() if v['result'] in (True, 'html_400', 'other', 'fail')]
 
 
@@ -164,10 +163,12 @@ def predictions(table, labels, reviews):
 def decide(runtime, cells_path):
     table = list(cells(runtime, cells_path))
     labels = {f'{arm} {kind}': make(table, arm) for arm in HARNESSES for kind, make in (('cost', cost), ('gap', gap), ('candidates', candidates))}
-    runs = {c['name']: dict(task=c['task'], arm=c['arm'], measured=c['verdict'] is not None, input=c['input'],
-                            at_least=c['complete'] is False, output=(c['verdict'] or {}).get('usage', {}).get('output_tokens'),
-                            seconds=(c['verdict'] or {}).get('seconds'), calls=(c['verdict'] or {}).get('usage', {}).get('calls'),
-                            shares=c['shares'], defects=defects(c), faults=c['faults']) for c in table}
+    runs = {c['name']: dict(  # every attempt that ran an owner keeps its usage, measured or not
+        task=c['task'], arm=c['arm'], measured=c['verdict'] is not None, usage=(c['record'] or {}).get('usage'),
+        seconds=(c['record'] or {}).get('seconds'), shares=c['shares'], defects=defects(c), faults=c['faults'],
+        outside_scope=c['verdict']['checks']['scope_violations'] if c['verdict'] else None,
+        why=None if c['verdict'] else 'no verdict' if not c['record'] else
+        'treatment not proved' if c['record']['status'] == 'GRADED' else c['record']['status']) for c in table}
     return dict(runs=runs, labels=labels, predictions=predictions(table, labels, read(Path(runtime['output']).parent / 'reviews.json')),
                 undecidable=UNDECIDABLE)
 
@@ -176,9 +177,11 @@ def text(result):
     lines = ['== runs']
     for name, run in result['runs'].items():
         shares = ', '.join(f'{k} {v:.0%}' for k, v in sorted((run['shares'] or {}).items(), key=lambda kv: -kv[1]))
-        lines.append(f'{name}: ' + (f'input {"at least " if run["at_least"] else ""}{run["input"]:,} output {run["output"]:,} '
-                                    f'seconds {run["seconds"]:.0f} calls {run["calls"]} | {shares or "no breakdown"} | defects '
-                                    f'{run["defects"]}' if run['measured'] else 'not measured'))
+        usage = run['usage']
+        cost = (f'input {"" if usage["complete"] else "at least "}{usage["input_tokens"]:,} output {usage["output_tokens"]:,} '
+                f'seconds {run["seconds"]:.0f} calls {usage["calls"]}') if usage else 'no usage'
+        lines.append(f'{name}: {cost} | ' + (f'{shares or "no breakdown"} | defects {run["defects"]} | outside scope '
+                                             f'{run["outside_scope"]}' if run['measured'] else f'not measured: {run["why"]}'))
         lines += [f'  fault: {f["reason"]} account={f["account"]} usage={f["usage"]}' for f in run['faults']]
     lines.append('== labels')
     for key, entry in result['labels'].items():

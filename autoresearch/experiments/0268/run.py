@@ -184,23 +184,28 @@ def attempt(runtime, name, task_id, arm):
 def fault(out, trace):
     """DESIGN "Launch": (reason, account) when the attempt in out is a fault, else None. Any session's account limit,
     failed login, outage or failed model call is one, even when the owner went on to finish; so are an owner that did
-    not start and a teardown not proved clean. A call the watchdog cut is none: its usage is a lower bound."""
-    failed = records.failures(out, trace)
-    account = [f for f in failed if ACCOUNT.search(f)]
-    if failed:
-        return f'{"account" if account else "failed model call"}: {(account or failed)[0][:300]}', bool(account)
+    not start and a teardown not proved clean. A call the watchdog cut is none: its usage is a lower bound. A fault is
+    an account's when a failure or the owner's stderr (0233's classifier) names a limit or a login."""
+    failed, stderr = records.failures(out, trace), out / 'run/stderr'
     result = json.loads((out / 'run/result.json').read_text()) if (out / 'run/result.json').is_file() else {}
-    if records.owner_id(out) is None:
-        tail = (out / 'run/stderr').read_text(errors='replace').strip()[-300:] if (out / 'run/stderr').is_file() else ''
-        return f'the owner did not start (status {result.get("owner_status")}): {tail}', False
-    if result.get('teardown') != 'CLEAN':
-        return f'teardown {result.get("teardown")}: {result.get("teardown_error")}', False
-    return None
+    if failed:
+        why = f'failed model call: {failed[0][:300]}'
+    elif records.owner_id(out) is None:
+        tail = stderr.read_text(errors='replace').strip()[-300:] if stderr.is_file() else ''
+        why = f'the owner did not start (status {result.get("owner_status")}): {tail}'
+    elif result.get('teardown') != 'CLEAN':
+        why = f'teardown {result.get("teardown")}: {result.get("teardown_error")}'
+    else:
+        return None
+    account = [f[:300] for f in failed if ACCOUNT.search(f)] + [
+        kind for _, kind in (prior.quota.prior.stderr_hits(stderr) if stderr.is_file() else ())]
+    return (f'account: {account[0]}' if account else why), bool(account)
 
 
 def grade(out, plan, runtime, trace):
-    """Usage, proof of treatment, final tree and checks of a cell whose owner ran. Re-runnable: a materialized tree is
-    kept (Docker Desktop may refuse to mount a path deleted and made again moments before), a partial one set aside."""
+    """Usage, proof of treatment, final tree and checks of a cell whose owner ran. Checks without a verdict (Docker did
+    not start, say) raise: the run stops, and the next start grades the kept cell again. A materialized tree is kept
+    (Docker Desktop may refuse to mount a path deleted and made again moments before), a partial one set aside."""
     result = json.loads((out / 'run/result.json').read_text())
     if (out / 'snapshot').exists() and not (out / 'snapshot.json').is_file():
         (out / 'snapshot').rename(out / f'snapshot.partial-{time.time_ns()}')
@@ -213,12 +218,14 @@ def grade(out, plan, runtime, trace):
     except locate.LocatorError as exc:
         return dict(verdict, status='NO_TREE', reason=str(exc))
     verdict['tree'] = dict(rule=selection['rule'], path=selection.get('path'), sha=selection.get('sha'))
-    try:
-        checks = prior.checked(out, runtime)
-    except check.NoVerdict as exc:
-        return dict(verdict, status='NO_CHECKS', reason=str(exc))
-    return dict(verdict, status='GRADED', checks={k: checks[k] for k in (
-        'public_pass', 'oracle', 'scope_violations', 'changed', 'product_check_pass')})
+    checks = prior.checked(out, runtime)
+    return dict(verdict, status='GRADED', checks=dict({k: checks[k] for k in (
+        'public_pass', 'oracle', 'scope_violations', 'changed', 'product_check_pass')}, public=commands(checks['public'])))
+
+
+def commands(public):
+    """Each public check command's result: passed or not."""
+    return {' '.join(r['argv']): r['exit_code'] == 0 for r in public}
 
 
 def write(path, record):

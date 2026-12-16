@@ -149,6 +149,24 @@ def test_gaps_leave_a_lower_bound(tmp_path):
     assert records.usage(found, 'X')['gaps'][-2] == 'owner X not in the trace'
 
 
+def test_a_bundle_the_watchdog_cut_keeps_what_it_holds(tmp_path):
+    owner_stream(tmp_path)
+    trace = Trace(tmp_path, 'R').thread('O')
+    trace.call('O', 100, [said('user', 'Fix it.')], previous=trace.call('O', 50, [said('user', 'Fix it.')]))
+    trace.call('O', 200)
+    trace.write()
+    packer, step = zstd.ZstdCompressor(), zstd.ZstdCompressor.FLUSH_BLOCK  # Codex streams its shard block by block
+    kept, lost = b''.join(packer.compress(r, step) for r in trace.shard[:-2]), packer.compress(b''.join(trace.shard[-2:]), step)
+    (trace.folder / 'payloads/000001.zst').write_bytes(kept + lost[:len(lost) // 2])
+    with (trace.folder / 'trace.jsonl').open('a') as log:
+        log.write('{"schema_version": 3, "seq": 99, "payl')
+    found = records.read(tmp_path)
+    assert records.usage(found, 'O') == dict(input_tokens=150, output_tokens=2, calls=3, complete=False, gaps=[
+        'trace trace-x-R cut: its event log and 2 payloads lost', 'a call of O has no usage record'])
+    plan = dict(arm='A', model='gpt-6.3-astra', effort='xhigh', skill=None)
+    assert records.treatment(tmp_path, plan, found)['proved'] and not records.failures(tmp_path, found)
+
+
 def fault_cell(tmp_path, result=dict(owner_status='EXITED_0', teardown='CLEAN'), owner='O'):
     out = tmp_path / 'output' / 'c1'
     (out / 'run').mkdir(parents=True)
@@ -192,6 +210,15 @@ def test_an_owner_that_did_not_start_or_an_unproved_teardown_is_a_fault(tmp_path
     assert why.startswith(reason) and account is False
 
 
+def test_a_login_error_only_on_stderr_makes_the_fault_an_accounts(tmp_path):
+    out = fault_cell(tmp_path, dict(owner_status='EXITED_NONZERO', teardown='CLEAN'), None)
+    (out / 'run/stderr').write_text('ERROR: Your access token could not be refreshed: refresh_token_reused\n')
+    assert run.fault(out, records.read(out)) == ('account: codex authentication (stderr)', True)
+    finished = fault_cell(tmp_path / 'ok')  # stderr chooses the kind of a fault, never makes one
+    (finished / 'run/stderr').write_text('ERROR: 401 Unauthorized from a plugin catalogue\n')
+    assert run.fault(finished, records.read(finished)) is None
+
+
 def test_a_call_the_watchdog_cut_is_no_fault_and_a_lower_bound(tmp_path):
     out = fault_cell(tmp_path, dict(owner_status='HANG_TIMEOUT', teardown='CLEAN'))
     trace = Trace(out, 'R').thread('O')
@@ -203,13 +230,14 @@ def test_a_call_the_watchdog_cut_is_no_fault_and_a_lower_bound(tmp_path):
 
 
 def h_owner(tmp_path):
-    """An H owner: the injected full-resolve skill, then resume (named only in a code cell's source), a .hehehe/ write, an unmatched hehehe listing, a
-    compaction and a delivery whose output outgrows the next call's input; a child; one unfinished call."""
+    """An H owner: the injected full-resolve skill read through a variable, resume named only in a code cell's source,
+    a run record, an unmatched hehehe listing, a compaction and a delivery whose output outgrows the next call's input;
+    a child; one unfinished call."""
     owner_stream(tmp_path)
     trace = Trace(tmp_path, 'R').thread('O').thread('C', parent='O', task='t')
     skill = '<skill>\n<name>hehehe:full-resolve</name>\n' + 'B' * 359  # 400 characters
     r1 = trace.call('O', 1000, [said('user', 'Do it.'), said('user', skill)], issued=['k1'])
-    trace.tool('O', 'k1', 'cat /h/hehehe/0.4.0/skills/full-resolve/SKILL.md /harness/caller.json')
+    trace.tool('O', 'k1', 'cat "$SKILLS/full-resolve/SKILL.md" /harness/caller.json')
     r2 = trace.call('O', 1200, [output('k1', 800)], issued=['k2'], previous=r1)
     trace.code_cell('O', 'k2', "store('s', '/h/hehehe/0.4.0/skills/resume/scripts')", 'node /s/run-state.mjs init')
     r3 = trace.call('O', 1500, [output('k2', 400)], issued=['k3'], previous=r2)
@@ -227,7 +255,7 @@ def h_owner(tmp_path):
 
 def test_breakdown_counts_each_input_token_once_by_class(tmp_path):
     found = records.breakdown(h_owner(tmp_path), 'O', 'H')
-    assert found['classes'] == {'full-resolve': 1000 + 300 + 300 + 300, 'resume': 900 + 100 + 1100 + 110,
+    assert found['classes'] == {'full-resolve': 1000 + 300 + 300 + 300, 'resume': 900 + 100 + 100, 'run records': 1100 + 10,
                                 'work': 1190, 'delivery': 500 + 1000, 'other sessions': 300}
     assert found['input'] == 7100 == sum(found['classes'].values())
     assert found['unmatched'] == ['exec_command: ls -la /h/hehehe/0.4.0']
@@ -236,14 +264,19 @@ def test_breakdown_counts_each_input_token_once_by_class(tmp_path):
 def test_breakdown_rows_belong_to_their_arm(tmp_path):
     owner_stream(tmp_path)
     trace = Trace(tmp_path, 'R').thread('O')
-    r1 = trace.call('O', 1000, [said('developer', 'The following Devlyn instructions are defaults' + 'x' * 354)], issued=['k1'])
-    trace.tool('O', 'k1', 'python3 /home/p/.devlyn/cli/releases/devlyn-cli/4.3.38/config/skills/_shared/role-config.py')
+    message = dict(type='message', role='developer', content=[  # devlyn's part only, not the catalog beside it
+        dict(type='input_text', text='The following Devlyn instructions are defaults' + 'x' * 354),
+        dict(type='input_text', text='<skills_instructions>' + 'y' * 579)])
+    r1 = trace.call('O', 1000, [message], issued=['k1'])
+    plugin = 'exec_command: cat /home/p/.codex/plugins/cache/devlyn-harness-v4-3-38/skills/a/SKILL.md'
+    trace.code_cell('O', 'k1', 'x', plugin.removeprefix('exec_command: '), 'ls /opt/devlyn-tools')
     trace.call('O', 800, [output('k1', 400)], previous=r1)
     trace.write()
     trace = records.read(tmp_path)
-    assert records.breakdown(trace, 'O', 'D')['classes'] == {'devlyn': 1000 + 200, 'work': 600}
-    assert records.breakdown(trace, 'O', 'A') == dict(classes={'devlyn': 100 + 100, 'work': 900 + 100 + 600}, input=1800, unmatched=[
-        'exec_command: python3 /home/p/.devlyn/cli/releases/devlyn-cli/4.3.38/config/skills/_shared/role-config.py'])
+    assert records.breakdown(trace, 'O', 'D') == dict(classes={'devlyn': 1000 + 200, 'work': 600}, input=1800,
+                                                      unmatched=['exec_command: ls /opt/devlyn-tools'])
+    assert records.breakdown(trace, 'O', 'A') == dict(classes={'devlyn': 100 + 100, 'work': 900 + 100 + 600}, input=1800,
+                                                      unmatched=[plugin, 'exec_command: ls /opt/devlyn-tools'])
 
 
 def treated(tmp_path, arm, stderr='', injected=None, effort='xhigh'):
@@ -348,6 +381,19 @@ def test_a_fault_stops_the_run_and_the_next_start_continues(tmp_path, monkeypatc
     verdict = json.loads((tmp_path / 'output/c1/verdict.json').read_text())
     assert verdict['status'] == 'GRADED' and [f['account'] for f in verdict['faults']] == [True, False]
     assert verdict['faults'][0]['usage']['calls'] == 1
+
+
+def test_checks_without_a_verdict_stop_the_run_and_the_next_start_grades_the_kept_cell(tmp_path, monkeypatch):
+    runtime, stopped = fault_runtime(tmp_path, monkeypatch, [None]), []
+
+    def no_verdict(out, plan, runtime, trace):
+        raise run.check.NoVerdict('the evaluator container did not start')
+    monkeypatch.setattr(run, 'grade', no_verdict)
+    run.worker(runtime, [['c1', 'D4', 'A', 'codex']], threading.Lock(), threading.Event(), stopped)
+    assert 'did not start' in stopped[0] and not (tmp_path / 'output/c1/verdict.json').exists()
+    monkeypatch.setattr(run, 'grade', lambda out, plan, runtime, trace: dict(status='GRADED'))
+    assert run.run_cell(runtime, 'c1', 'D4', 'A') is None  # no second attempt: the kept owner run is graded
+    assert json.loads((tmp_path / 'output/c1/verdict.json').read_text())['status'] == 'GRADED'
 
 
 def test_two_faults_not_caused_by_an_account_make_the_cell_missing(tmp_path, monkeypatch):
@@ -481,23 +527,26 @@ def test_predictions_with_lower_bounds_reviews_and_missing_values():
 
 def test_defects_name_what_failed_twice():
     verdict = dict(checks=dict(public_pass=False, oracle=[dict(id='r1', status='FAIL'), dict(id='r2', status='FAIL')],
-                               scope_violations=['x.py']))
-    grade = dict(rows=dict(public=True, rows=dict(r1='FAIL', r2='PASS')),
+                               scope_violations=['x.py'], public={'pytest -k a': False, 'pytest': True, 'ruff': False}))
+    grade = dict(rows=dict(public={'pytest -k a': True, 'pytest': False, 'ruff': False}, rows=dict(r1='FAIL', r2='PASS')),
                  final={'d4-writer-death': {'result': True}, 'qty': {'result': 'unresolved'}, 'malformed-json': {'result': 'html_400'}})
-    assert decide.defects(dict(verdict=verdict, grade=grade)) == [
-        'hidden row r1', 'outside scope: x.py', 'd4-writer-death: True', 'malformed-json: html_400']
+    assert decide.defects(dict(verdict=verdict, grade=grade)) == [  # scope is listed beside them, not among them
+        'public check ruff', 'hidden row r1', 'd4-writer-death: True', 'malformed-json: html_400']
 
 
 def test_decision_text_prints_at_least_faults_and_what_this_size_cannot_decide():
-    result = dict(runs={'c1': dict(measured=True, input=5000, at_least=True, output=10, seconds=60.0, calls=3,
-                                   shares={'work': 0.6, 'devlyn': 0.4}, defects=[], faults=[dict(
-                                       reason='failed model call: x', account=False, usage=None)])},
+    usage = dict(input_tokens=5000, output_tokens=10, calls=3, complete=False)
+    result = dict(runs={'c1': dict(measured=True, usage=usage, seconds=60.0, shares={'work': 0.6, 'devlyn': 0.4}, defects=[],
+                                   outside_scope=['x.py'], faults=[dict(reason='failed model call: x', account=False, usage=None)]),
+                        'c2': dict(measured=False, usage=dict(usage, complete=True), seconds=9.0, why='treatment not proved',
+                                   shares=None, faults=[])},
                   labels={'D cost': dict(label=decide.NOT, ratios={'D4': 2.0}, geomean=2.0, at_least=['c1'], p=0.1)},
                   predictions={}, undecidable=decide.UNDECIDABLE)
     lines = decide.text(result).splitlines()
-    assert lines[1] == 'c1: input at least 5,000 output 10 seconds 60 calls 3 | work 60%, devlyn 40% | defects []'
+    assert lines[1] == "c1: input at least 5,000 output 10 seconds 60 calls 3 | work 60%, devlyn 40% | defects [] | outside scope ['x.py']"
     assert lines[2] == '  fault: failed model call: x account=False usage=None'
-    assert lines[4].startswith('D cost: Not decided | ratios D4 2.00 geomean at least 2.00')
+    assert lines[3] == 'c2: input 5,000 output 10 seconds 9 calls 3 | not measured: treatment not proved'
+    assert lines[5].startswith('D cost: Not decided | ratios D4 2.00 geomean at least 2.00')
     assert lines[-4:] == [f'- {line}' for line in decide.UNDECIDABLE]
 
 
@@ -512,8 +561,12 @@ def test_report_prints_each_session_bounded_with_its_secret_task_hidden(grade, t
     assert 'first prompt: Review the diff.' in printed and grade.clip('x' * 4000).count('x') == 3000
 
 
-def test_coupling_score_with_markdown(grade, tmp_path):
+@pytest.mark.parametrize('written,found', [('**Final coupling score:** 3/10', True),
+                                           ('- Final coupling score (non-trivial application work): 3/10', True),
+                                           ('- Final coupling score (non-trivial application work):', False),
+                                           ('Project profile score: 7/10', False)])
+def test_coupling_score_as_hehehe_writes_it(grade, tmp_path, written, found):
     (tmp_path / 'cell/work/.hehehe').mkdir(parents=True)
     (tmp_path / 'tmp').mkdir()
-    (tmp_path / 'cell/work/.hehehe/architecture.md').write_text('**Final coupling score:** 3/10\n')
-    assert grade.coupling(tmp_path) is True
+    (tmp_path / 'cell/work/.hehehe/done-criteria.md').write_text(written + '\n- Structural hard failures: none\n')
+    assert grade.coupling(tmp_path) is found

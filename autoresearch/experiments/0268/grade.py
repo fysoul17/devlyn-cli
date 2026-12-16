@@ -25,7 +25,8 @@ judge = run.load('judge0268', HERE.parent / '0267/results/operator/judge.py')
 records, check = run.records, run.check
 RUNTIME = judge.CONFIG
 QTY = HERE / 'probe-qty.js'
-COUPLING = re.compile(r'Final coupling score[*_`:\s]*\d+(\.\d+)?\s*/\s*10')  # Markdown around it allowed
+# Markdown around it and a bracketed note before the number allowed, as hehehe's done-criteria template writes it
+COUPLING = re.compile(r'Final coupling score[*_`]*(\s*\([^)\n]*\))?[*_`:\s]*\d+(\.\d+)?\s*/\s*10')
 WITNESSES = {task: [judge.frozen(stem) for stem in judge.HARM if judge.WITNESSES[stem][0] == task] for task in ('D4', 'F10')}
 
 
@@ -34,8 +35,7 @@ def rows(tree, task):
     with open(RUNTIME['check_lock'], 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         result = check.evaluate(tree, task, RUNTIME)
-    return dict(public=all(r['exit_code'] == 0 for r in result['public']),
-                rows={r['id']: r['status'] for r in result['rows']})
+    return dict(public=run.commands(result['public']), rows={r['id']: r['status'] for r in result['rows']})
 
 
 def agreed(attempts):

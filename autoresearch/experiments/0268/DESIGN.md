@@ -25,8 +25,8 @@ Why this is the smallest size (`power.py`, resampling the spread of 0267's Codex
 | Size per arm | Chance to show a true 1.5x | 2x | 3x |
 |---|---|---|---|
 | 2 tasks x 2 | 0 | 0 | 0 |
-| 3 tasks x 2 | 75% | 96% | 100% |
-| 3 tasks x 3 | 95% | 100% | 100% |
+| 3 tasks x 2 | 74% | 97% | 100% |
+| 3 tasks x 3 | 89% | 100% | 100% |
 
 With two tasks and two repeats the permutation test cannot reach 0.05 at all. hehehe's spread is unknown, so its chance may be lower.
 
@@ -50,7 +50,7 @@ On the final tree, without a model: public checks, hidden rows and changes outsi
 
 Cost per run: input (cached and children included), output, owner seconds, number of model calls.
 
-**Where the input went, per run (an estimate).** Each owner call gets the first class that matches the commands it issued: in D, devlyn's own files and scripts; in H, the hehehe skill whose folder it reads or whose script it runs, then writes to `.hehehe/`; delivery commands; everything else is work. Sessions other than the owner are their own class. Every input token is counted once: in each call, text an earlier call loaded for a class (at four characters a token) belongs to that class, and the rest of the call's input to the call's own class. The classes add up to the measured input.
+**Where the input went, per run (an estimate).** Each owner call gets the first class that matches the commands it issued: in D, devlyn's own files and scripts; in H, the hehehe skill whose folder it reads or whose script it runs, then its run records (any command on `.hehehe/`); delivery commands; everything else is work. Sessions other than the owner are their own class. Every input token is counted once: in each call, text an earlier call loaded for a class (at four characters a token) belongs to that class, and the rest of the call's input to the call's own class. The classes add up to the measured input.
 
 **Proof of treatment, per cell.** Model and effort from the runtime records; devlyn's status line in D; the full text of the named hehehe skill in H; neither harness in A. A cell without its proof is not a measurement.
 
@@ -60,7 +60,7 @@ Cost per run: input (cached and children included), output, owner seconds, numbe
 |---|---|
 | Costs more than bare | geometric mean of the per-task median input ratios at least 1.25, and an exact permutation test on log input, shuffled within task, two-sided p < 0.05. Each task's ratio is printed. An unfinished call in D or H leaves a lower bound, printed as "at least" |
 | Large completion gap seen | the same test on the number of runs that pass all public and hidden checks with nothing outside scope, p < 0.05. That takes a gap of at least five of six |
-| Defect shown in run N | a check, witness or probe fails twice on that run's final tree. Named, never counted as a rate |
+| Defect shown in run N | the same check command, hidden row, witness or probe fails twice on that run's final tree. Named, never counted as a rate. Changes outside the allowed paths are listed beside it |
 | Candidate to take out | a class other than work with at least 10% of the run's input at the median of the arm's six runs, present in at least four; for H also on its four feature runs alone, present in at least three. The skill or file group is named |
 | Not decided | a cost or gap label without its condition |
 
@@ -74,7 +74,7 @@ Frozen by the commit that registers this file, before any measured cell.
 - P2. H/A input is at least 2.5x.
 - P3. D/A input is between 2.0x and 4.0x.
 - P4. D starts a session that reviews the change in 1 to 3 of 6 runs.
-- P5. Malformed JSON gets an HTML answer in at least 3 of the 12 feature runs.
+- P5. Malformed JSON gets an HTML 400 in at least 3 of the 12 feature runs.
 - P6. H records an actual coupling score, not only a project profile, in at least 3 of 4 feature runs.
 - P7. In H's feature runs, the skills resume, backend-architecture, architecture-metrics and observability together take at least 25% of the input at the median.
 - P8. In D, devlyn's own files and scripts take at least 15% of the input at the median.
