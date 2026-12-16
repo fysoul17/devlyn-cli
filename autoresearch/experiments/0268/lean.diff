@@ -1,0 +1,494 @@
+Only in a: CHANGELOG.md
+Only in a: README.en.md
+Only in a: README.md
+Only in a: USAGE.md
+diff -ru a/bin/hehehe.mjs b/bin/hehehe.mjs
+--- a/bin/hehehe.mjs
++++ b/bin/hehehe.mjs
+@@ -9,7 +9,6 @@
+   uninstallGlobal,
+   uninstallProject,
+ } from "../lib/installer.mjs";
+-import { runProfileCli } from "../plugins/hehehe/skills/architecture-metrics/scripts/project-profile.mjs";
+ import { confirmLegacyRemoval } from "../lib/confirmation.mjs";
+ import { installClaude, uninstallClaude } from "../lib/claude-installer.mjs";
+ 
+@@ -50,9 +49,6 @@
+   if (args.includes("--version") || args.includes("-v")) {
+     return { version: true };
+   }
+-  if (args[0] === "profile") {
+-    return { command: "profile", profileArgs: args.slice(1) };
+-  }
+   if (args[0] !== "install" && args[0] !== "uninstall") {
+     throw new Error("Expected the install, uninstall, or profile command.\n\n" + usage());
+   }
+@@ -178,10 +174,6 @@
+   if (parsed.version) {
+     const packageJson = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
+     console.log(packageJson.version);
+-    return;
+-  }
+-  if (parsed.command === "profile") {
+-    await runProfileCli(parsed.profileArgs);
+     return;
+   }
+ 
+diff -ru a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -21,7 +21,6 @@
+     "test": "node --test",
+     "maintenance:check": "node plugins/hehehe/skills/maintain-codebase/scripts/maintenance-audit.mjs scan --project . --json",
+     "validate": "node scripts/check-syntax.mjs && npm test",
+-    "verification:ci": "node plugins/hehehe/skills/resume/scripts/ci-verification.mjs .",
+     "release:plan": "node scripts/release.mjs plan",
+     "release:prepare": "node scripts/release.mjs prepare",
+     "release:verify": "node scripts/release.mjs verify",
+diff -ru a/plugins/hehehe/.codex-plugin/plugin.json b/plugins/hehehe/.codex-plugin/plugin.json
+--- a/plugins/hehehe/.codex-plugin/plugin.json
++++ b/plugins/hehehe/.codex-plugin/plugin.json
+@@ -31,14 +31,11 @@
+     "defaultPrompt": [
+       "Use $hehehe:full-resolve to build this feature end to end.",
+       "Use $hehehe:frontend-architecture to build frontend features with FSD and Tailwind.",
+-      "Use $hehehe:backend-architecture to design or review backend boundaries and data access.",
+-      "Use $hehehe:observability to verify local runtime evidence and structured backend errors.",
+       "Use $hehehe:repository-knowledge to initialize, synchronize, and verify project knowledge.",
+       "Use $hehehe:maintain-codebase to audit drift and prepare one focused maintenance change.",
+       "Use $hehehe:pr-loop to repair CI and review feedback until the pull request reaches its authorized terminal state.",
+       "Use $hehehe:subagent-resolve to resolve and implement a ready task with parallel Codex sub-agents.",
+-      "Use $hehehe:doctor to diagnose the plugin and project setup.",
+-      "Use $hehehe:resume to continue the active workflow run."
++      "Use $hehehe:doctor to diagnose the plugin and project setup."
+     ],
+     "brandColor": "#111827"
+   }
+diff -ru a/plugins/hehehe/skill-catalog.json b/plugins/hehehe/skill-catalog.json
+--- a/plugins/hehehe/skill-catalog.json
++++ b/plugins/hehehe/skill-catalog.json
+@@ -2,8 +2,6 @@
+   "schemaVersion": 1,
+   "plugin": "hehehe",
+   "skills": [
+-    "architecture-metrics",
+-    "backend-architecture",
+     "browser-validate",
+     "clean",
+     "design-system",
+@@ -17,12 +15,10 @@
+     "ideate",
+     "implement-ui",
+     "maintain-codebase",
+-    "observability",
+     "pr-loop",
+     "preflight",
+     "repository-knowledge",
+     "resolve",
+-    "resume",
+     "review",
+     "subagent-resolve",
+     "update-docs"
+Only in a/plugins/hehehe/skills: architecture-metrics
+Only in a/plugins/hehehe/skills: backend-architecture
+diff -ru a/plugins/hehehe/skills/browser-validate/SKILL.md b/plugins/hehehe/skills/browser-validate/SKILL.md
+--- a/plugins/hehehe/skills/browser-validate/SKILL.md
++++ b/plugins/hehehe/skills/browser-validate/SKILL.md
+@@ -26,8 +26,6 @@
+ 9. Capture screenshots when visual evidence is useful.
+ 10. Fix confirmed issues and rerun the affected browser steps.
+ 
+-Apply the zero-install default from `hehehe:observability`; browser tooling is sufficient unless full logs, metrics, and traces were explicitly requested.
+-
+ ## Reporting
+ 
+ Record results in the active run's `checks.md`, or `.hehehe/BROWSER-RESULTS.md` only when no run exists. Include the URL and route, actions performed, desktop/mobile coverage when relevant, console and network findings, screenshots, pass/fail status, and remaining manual QA.
+diff -ru a/plugins/hehehe/skills/clean/SKILL.md b/plugins/hehehe/skills/clean/SKILL.md
+--- a/plugins/hehehe/skills/clean/SKILL.md
++++ b/plugins/hehehe/skills/clean/SKILL.md
+@@ -22,4 +22,4 @@
+ 
+ Run checks after cleanup. Do not perform broad refactors or mechanically split files unless needed for correctness or to pass an applicable architecture gate.
+ 
+-Do not remove a task worktree, delete its branch, stop user-owned processes, or delete Compose volumes as ordinary cleanup. Use the explicit retirement gate in `hehehe:resume` only when the user requests it.
++Do not remove a task worktree, delete its branch, stop user-owned processes, or delete Compose volumes as ordinary cleanup.
+diff -ru a/plugins/hehehe/skills/doctor/scripts/doctor.mjs b/plugins/hehehe/skills/doctor/scripts/doctor.mjs
+--- a/plugins/hehehe/skills/doctor/scripts/doctor.mjs
++++ b/plugins/hehehe/skills/doctor/scripts/doctor.mjs
+@@ -337,22 +337,6 @@
+       invalidSkills.push(`${directory} (${error.code === "ENOENT" ? "missing" : error.message})`);
+     }
+   }
+-  const resumeTemplate = path.join(
+-    options.projectSkillsRoot,
+-    "hehehe-resume",
+-    "templates",
+-    "done-criteria.md",
+-  );
+-  let resumeTemplateValid = false;
+-  try {
+-    const templateDetails = fs.lstatSync(resumeTemplate);
+-    resumeTemplateValid = !templateDetails.isSymbolicLink() && templateDetails.isFile();
+-  } catch {
+-    resumeTemplateValid = false;
+-  }
+-  if (!resumeTemplateValid) {
+-    invalidSkills.push("hehehe-resume (done-criteria template missing)");
+-  }
+   if (invalidSkills.length > 0) {
+     addCheck(
+       checks,
+diff -ru a/plugins/hehehe/skills/experience-memory/SKILL.md b/plugins/hehehe/skills/experience-memory/SKILL.md
+--- a/plugins/hehehe/skills/experience-memory/SKILL.md
++++ b/plugins/hehehe/skills/experience-memory/SKILL.md
+@@ -11,7 +11,7 @@
+ 
+ ## Recall
+ 
+-`resume` init and status return `memory_context` for the run goal. Review only relevant records, follow their source references and discard obsolete advice. If the goal is broad or phrased differently, run a narrower query:
++Review only relevant records, follow their source references and discard obsolete advice. If the goal is broad or phrased differently, run a narrower query:
+ 
+ ```text
+ node scripts/memory.mjs recall --project <root> --query "completion gate stale evidence" --limit 3 --json
+diff -ru a/plugins/hehehe/skills/experience-memory/scripts/experience.mjs b/plugins/hehehe/skills/experience-memory/scripts/experience.mjs
+--- a/plugins/hehehe/skills/experience-memory/scripts/experience.mjs
++++ b/plugins/hehehe/skills/experience-memory/scripts/experience.mjs
+@@ -187,8 +187,7 @@
+   });
+ }
+ 
+-// Read-only report of which retained notes are currently eligible. Kept under
+-// its earlier name because resume calls it after a run completes.
++// Read-only report of which retained notes are currently eligible.
+ export function syncExperiences(project) {
+   return safe(() => {
+     const { records, skipped } = collect(repository(project));
+diff -ru a/plugins/hehehe/skills/feature-spec/SKILL.md b/plugins/hehehe/skills/feature-spec/SKILL.md
+--- a/plugins/hehehe/skills/feature-spec/SKILL.md
++++ b/plugins/hehehe/skills/feature-spec/SKILL.md
+@@ -7,7 +7,7 @@
+ 
+ Use before implementing a discrete feature.
+ 
+-Initialize a run with the run-state script bundled with `hehehe:resume`, or reuse the active run only when its goal matches. Write `feature-spec.md` and `done-criteria.md` inside that run directory with:
++Write `feature-spec.md` and `done-criteria.md` in `.hehehe/` with:
+ 
+ - user story
+ - behavior
+diff -ru a/plugins/hehehe/skills/frontend-architecture/SKILL.md b/plugins/hehehe/skills/frontend-architecture/SKILL.md
+--- a/plugins/hehehe/skills/frontend-architecture/SKILL.md
++++ b/plugins/hehehe/skills/frontend-architecture/SKILL.md
+@@ -59,7 +59,7 @@
+ 
+ ## Coupling Gate
+ 
+-Use `hehehe:architecture-metrics` for non-trivial frontend work. Select the Lite, Standard, or Strict project profile first, then apply its five dimensions and profile-specific thresholds to the changed FSD unit:
++Select the Lite, Standard, or Strict project profile first, then apply its five dimensions and profile-specific thresholds to the changed FSD unit:
+ 
+ - responsibility overlap: rendering, state, validation, API, and orchestration mixed in one unit
+ - dependency direction: FSD layer or slice-public-API violations
+@@ -81,6 +81,5 @@
+ Before completion:
+ 
+ 1. Review actual imports and changed integration points.
+-2. Run `hehehe:architecture-metrics` and record its report in `checks.md`.
+-3. Run typecheck, lint, focused tests, production build, and browser validation as applicable.
+-4. Block new FSD boundary violations and parallel styling systems without authorization in every profile. Apply the selected profile's coupling thresholds and block its fail range unless the user explicitly accepts a concrete legacy constraint and follow-up risk.
++2. Run typecheck, lint, focused tests, production build, and browser validation as applicable.
++3. Block new FSD boundary violations and parallel styling systems without authorization in every profile. Apply the selected profile's coupling thresholds and block its fail range unless the user explicitly accepts a concrete legacy constraint and follow-up risk.
+diff -ru a/plugins/hehehe/skills/full-resolve/SKILL.md b/plugins/hehehe/skills/full-resolve/SKILL.md
+--- a/plugins/hehehe/skills/full-resolve/SKILL.md
++++ b/plugins/hehehe/skills/full-resolve/SKILL.md
+@@ -1,32 +1,29 @@
+ ---
+ name: full-resolve
+-description: "Run the complete Codex-first implementation and release-readiness pipeline for a feature, broad change, or multi-step request: workspace/run setup, architecture and build gates, browser and observability validation, review, fix loop, cleanup, repository knowledge, and final evidence. Use when the user wants end-to-end delivery rather than one narrowly scoped bug fix."
++description: "Run the complete Codex-first implementation and release-readiness pipeline for a feature, broad change, or multi-step request: build gates, browser validation, review, fix loop, cleanup, repository knowledge, and final evidence. Use when the user wants end-to-end delivery rather than one narrowly scoped bug fix."
+ ---
+ 
+ # hehehe:full-resolve
+ 
+ Use this for end-to-end implementation from a spec, issue, prompt, or `.hehehe/implementation-spec.md`. Use `hehehe:resolve` instead for one reproducible bug or failing check that needs a focused repair loop.
+ 
+-Scale the pipeline to the change. Each step states when it applies; skip a step that does not apply and say so in `checks.md` rather than performing it as ceremony.
++Scale the pipeline to the change. Each step states when it applies; skip a step that does not apply and say so in `.hehehe/checks.md` rather than performing it as ceremony.
+ 
+ ## Pipeline
+ 
+-1. **Workspace and run**: use `hehehe:resume` in automatic mode before editing. It selects or reuses the task branch and worktree, assigns the runtime identity, and resumes or initializes the matching run. Never move dirty source changes to prepare isolation.
+-2. **Intake**: read the request, the selected workspace, the active run artifacts, and the repository. Write `done-criteria.md` in the run directory: user goal, affected files or subsystems, expected behavior, verification commands, and known constraints. If resume returned `memory_context`, treat it as unverified history and check it against current sources with `hehehe:experience-memory`. In a maintained repository, run `hehehe:repository-knowledge` in `check` mode to load the project index; a missing baseline does not block implementation.
+-3. **Plan gate**: require a decision-complete plan before editing when the task touches auth or security, migrations or backfills, destructive or billable effects, public API contracts, or more than one deployable subsystem. Record invariants, scope, integration points, acceptance criteria, and verification. Stop for user input only when an unresolved decision changes scope or authority. Skip for a small, well-understood change.
+-4. **Architecture gate**: for non-trivial backend work use `hehehe:backend-architecture`; for non-trivial frontend work use `hehehe:frontend-architecture`; use both for cross-stack work. Use `hehehe:architecture-metrics` to select the project profile and record its thresholds and the chosen boundaries in `done-criteria.md` or the implementation spec. Skip for documentation-only, configuration-only, generated-code-only, or obvious one-line changes.
+-5. **Build**: implement the change directly in the task worktree. Treat security as a first-order coding priority, preserve the chosen boundaries without adding mechanical layers, and use FSD plus Tailwind for new frontend work unless the user requests otherwise. For affected backend or API boundaries, apply `hehehe:observability` in automatic mode instead of returning raw exceptions or adding ad hoc logging. Add tests when the behavior or blast radius justifies them.
+-6. **Build gate**: run the typecheck, lint, tests, build, and framework checks that apply. Record outcomes in `checks.md`. Fix the underlying issue and rerun when a check fails.
+-7. **Browser validation**: for UI or browser-facing work, use `hehehe:browser-validate` against the isolated app instance. Capture page errors, new console errors, failed requests, and status codes, and correlate a failing request with its backend log when applicable.
+-8. **Review and fix loop**: review the actual diff in one pass that covers correctness against the done criteria, security (auth, data exposure, injection, secrets, destructive actions), accidental complexity or duplication introduced by the change, and, for non-trivial application work, the backend/frontend completion gate plus `hehehe:architecture-metrics`. For a high-risk change, optionally ask Claude for a narrow independent review under the policy in `hehehe:hehehe`. Verify each finding, patch the smallest responsible area, and rerun the check that would catch it. Stop when remaining issues are resolved or explicitly documented as out of scope.
+-9. **Clean and docs**: use `hehehe:clean` for change-local hygiene, update relevant user-facing docs, and remove temporary artifacts. In a maintained repository, run `hehehe:repository-knowledge` in its default automatic mode. Route repository-wide drift or garbage-collection requests to `hehehe:maintain-codebase` instead of expanding ordinary cleanup.
+-10. **Complete**: record the verification results, the worktree decision, and any skipped steps with reasons in `checks.md`, then verify and complete the run through `hehehe:resume`. Write the final report. Do not automatically remove the worktree or delete its branch.
++1. **Intake**: read the request, the selected workspace, the active run artifacts, and the repository. Write `done-criteria.md` in `.hehehe/`: user goal, affected files or subsystems, expected behavior, verification commands, and known constraints. In a maintained repository, run `hehehe:repository-knowledge` in `check` mode to load the project index; a missing baseline does not block implementation.
++2. **Plan gate**: require a decision-complete plan before editing when the task touches auth or security, migrations or backfills, destructive or billable effects, public API contracts, or more than one deployable subsystem. Record invariants, scope, integration points, acceptance criteria, and verification. Stop for user input only when an unresolved decision changes scope or authority. Skip for a small, well-understood change.
++3. **Build**: implement the change directly in the task worktree. Treat security as a first-order coding priority, preserve the chosen boundaries without adding mechanical layers, and use FSD plus Tailwind for new frontend work unless the user requests otherwise. Add tests when the behavior or blast radius justifies them.
++4. **Build gate**: run the typecheck, lint, tests, build, and framework checks that apply. Record outcomes in `.hehehe/checks.md`. Fix the underlying issue and rerun when a check fails.
++5. **Browser validation**: for UI or browser-facing work, use `hehehe:browser-validate` against the isolated app instance. Capture page errors, new console errors, failed requests, and status codes, and correlate a failing request with its backend log when applicable.
++6. **Review and fix loop**: review the actual diff in one pass that covers correctness against the done criteria, security (auth, data exposure, injection, secrets, destructive actions), accidental complexity or duplication introduced by the change, and, for non-trivial application work, the backend/frontend completion gate. For a high-risk change, optionally ask Claude for a narrow independent review under the policy in `hehehe:hehehe`. Verify each finding, patch the smallest responsible area, and rerun the check that would catch it. Stop when remaining issues are resolved or explicitly documented as out of scope.
++7. **Clean and docs**: use `hehehe:clean` for change-local hygiene, update relevant user-facing docs, and remove temporary artifacts. In a maintained repository, run `hehehe:repository-knowledge` in its default automatic mode. Route repository-wide drift or garbage-collection requests to `hehehe:maintain-codebase` instead of expanding ordinary cleanup.
++8. **Complete**: record the verification results, the worktree decision, and any skipped steps with reasons in `.hehehe/checks.md`. Write the final report in `.hehehe/final-report.md`. Do not automatically remove the worktree or delete its branch.
+ 
+ ## Delivery
+ 
+ Implementation completion never implies that anything was committed, pushed, merged, or published.
+ 
+ - **Pull request**: only when the user requests PR delivery, use `hehehe:pr-loop` in `ready` or explicitly authorized `merge` mode.
+-- **Integrated local delivery and release**: when the user requests it or the repository has it configured, follow `hehehe:resume`. It owns the candidate, approval, and main-update rules and the release handoff.
+ 
+-Completion authority, the gated and ungated completion modes, and what blocks completion are defined in `hehehe:resume`. Codex owns final judgment; do not ship solely because Claude approved.
++Codex owns final judgment; do not ship solely because Claude approved.
+diff -ru a/plugins/hehehe/skills/full-resolve/agents/openai.yaml b/plugins/hehehe/skills/full-resolve/agents/openai.yaml
+--- a/plugins/hehehe/skills/full-resolve/agents/openai.yaml
++++ b/plugins/hehehe/skills/full-resolve/agents/openai.yaml
+@@ -1,4 +1,4 @@
+ interface:
+   display_name: "Hehehe Full Resolve"
+   short_description: "Complete implementation and verification pipeline"
+-  default_prompt: "Use $hehehe:full-resolve to deliver this feature or broad change end to end with workspace setup, gates, validation, review, cleanup, and documentation."
++  default_prompt: "Use $hehehe:full-resolve to deliver this feature or broad change end to end with gates, validation, review, cleanup, and documentation."
+diff -ru a/plugins/hehehe/skills/hehehe/SKILL.md b/plugins/hehehe/skills/hehehe/SKILL.md
+--- a/plugins/hehehe/skills/hehehe/SKILL.md
++++ b/plugins/hehehe/skills/hehehe/SKILL.md
+@@ -30,20 +30,16 @@
+ | Comparing the implementation against done criteria before shipping | `hehehe:preflight` |
+ | UI direction, design system, or UI implementation | `hehehe:design-ui`, `hehehe:design-system`, `hehehe:implement-ui` |
+ | Browser testing of a workflow | `hehehe:browser-validate` |
+-| Runtime evidence, structured errors, and request correlation | `hehehe:observability` |
+ | Periodic drift audit or one evidence-backed maintenance change | `hehehe:maintain-codebase` |
+ | Reconciling CI failures and review feedback on an existing pull request | `hehehe:pr-loop` |
+ | Docs after a code change, or long-lived project knowledge | `hehehe:update-docs`, `hehehe:repository-knowledge` |
+ | Plugin or project setup problems | `hehehe:doctor` |
+-| Preparing, inspecting, continuing, completing, or retiring a task workspace and run | `hehehe:resume` |
+ 
+ A small one-off fix needs no pipeline: make the change, run the check that covers it, and report.
+ 
+ ## Shared Rules
+ 
+-`hehehe:resume` is the single owner of the task lifecycle. Use it before new non-trivial code work. It defines the task branch and worktree decision, run state under `.hehehe/runs/<run-id>/`, the verification policy that gates completion, integrated local delivery, and release handoff. Other skills refer to it instead of repeating those rules; when they conflict with a summary elsewhere, `hehehe:resume` wins.
+-
+-Pipeline state lives in `.hehehe/`. Run artifacts (`state.json`, `done-criteria.md`, `build-log.md`, `checks.md`, `claude-review.md`, `final-report.md`) belong to the active run directory. Keep them concise; they are coordination artifacts, not documentation dumps. Preserve legacy singleton `.hehehe/*.md` files as history and do not append new runs to them.
++Pipeline state lives in `.hehehe/`. Run artifacts (`state.json`, `done-criteria.md`, `build-log.md`, `checks.md`, `claude-review.md`, `final-report.md`) belong in `.hehehe/`. Keep them concise; they are coordination artifacts, not documentation dumps.
+ 
+ Never relax, delete, or skip a required check to make a task pass, and never treat AI-authored pass claims as completion evidence. The trusted completion gate applies only where a repository has adopted a verification policy; elsewhere the project's own checks, actually run and recorded, are the verification.
+ 
+diff -ru a/plugins/hehehe/skills/implement-ui/SKILL.md b/plugins/hehehe/skills/implement-ui/SKILL.md
+--- a/plugins/hehehe/skills/implement-ui/SKILL.md
++++ b/plugins/hehehe/skills/implement-ui/SKILL.md
+@@ -7,7 +7,6 @@
+ 
+ Use to build UI after design direction is clear.
+ 
+-Use `hehehe:resume` in automatic mode before non-trivial implementation and run the app with the selected task workspace and runtime identity.
+ Use `hehehe:frontend-architecture` before non-trivial implementation.
+ 
+ - Default new frontend structure to FSD.
+diff -ru a/plugins/hehehe/skills/maintain-codebase/SKILL.md b/plugins/hehehe/skills/maintain-codebase/SKILL.md
+--- a/plugins/hehehe/skills/maintain-codebase/SKILL.md
++++ b/plugins/hehehe/skills/maintain-codebase/SKILL.md
+@@ -28,20 +28,19 @@
+ 
+ ## Workflow
+ 
+-1. Use `hehehe:resume` to select or continue one maintenance workspace and run.
+-2. Load `AGENTS.md`, repository knowledge, architecture profile, current diff, and maintenance policy.
+-3. Run the deterministic audit, project-native lint/test/build checks, `hehehe:repository-knowledge check`, and applicable architecture checks.
+-4. Separate findings into:
++1. Load `AGENTS.md`, repository knowledge, architecture profile, current diff, and maintenance policy.
++2. Run the deterministic audit, project-native lint/test/build checks, `hehehe:repository-knowledge check`, and applicable architecture checks.
++3. Separate findings into:
+    - structural or correctness drift
+    - change-locality and high-churn hotspots
+    - duplication or boundary erosion
+    - proven garbage such as unreachable code, unused dependencies, expired flags, stale generated output, or orphaned assets
+-5. Prove a candidate with references, ownership, runtime paths, tests, build output, and history. A heuristic score alone never proves garbage.
+-6. Select at most one coherent target per maintenance change. Prefer the smallest target with the highest expected reduction in future change cost.
+-7. Record the baseline, evidence, scope budget, rollback, and verification in the active run.
+-8. In `fix` or authorized `scheduled` mode, implement the bounded change and run focused plus repository-required checks.
+-9. In `pr` mode, hand the verified branch to `hehehe:pr-loop` in `ready` mode and create or update a draft maintenance PR.
+-10. Update repository knowledge only for durable structural or operational changes. Do not turn transient audit output into permanent documentation.
++4. Prove a candidate with references, ownership, runtime paths, tests, build output, and history. A heuristic score alone never proves garbage.
++5. Select at most one coherent target per maintenance change. Prefer the smallest target with the highest expected reduction in future change cost.
++6. Record the baseline, evidence, scope budget, rollback, and verification in the active run.
++7. In `fix` or authorized `scheduled` mode, implement the bounded change and run focused plus repository-required checks.
++8. In `pr` mode, hand the verified branch to `hehehe:pr-loop` in `ready` mode and create or update a draft maintenance PR.
++9. Update repository knowledge only for durable structural or operational changes. Do not turn transient audit output into permanent documentation.
+ 
+ ## Garbage-Collection Gate
+ 
+Only in a/plugins/hehehe/skills: observability
+diff -ru a/plugins/hehehe/skills/pr-loop/SKILL.md b/plugins/hehehe/skills/pr-loop/SKILL.md
+--- a/plugins/hehehe/skills/pr-loop/SKILL.md
++++ b/plugins/hehehe/skills/pr-loop/SKILL.md
+@@ -21,20 +21,19 @@
+ 
+ ## Loop
+ 
+-1. Use `hehehe:resume` to select the PR branch/worktree and matching run. Never repair a PR from a different or detached head accidentally.
+-2. Resolve one exact repository, PR number, base branch, head branch, and head SHA.
+-3. Read applicable `AGENTS.md`, branch protection, ownership rules, PR template, committed `.hehehe/pr-policy.json`, and the policy reference.
+-4. Fetch current PR metadata, required checks, failed-job logs, review decisions, and every unresolved actionable thread. Do not rely on a stale summary.
+-5. Record an iteration ledger in the active run: iteration, head SHA, check or thread identifier, verified cause, action, local evidence, pushed SHA, and resulting state.
+-6. Verify each finding against actual code, lines, logs, and tests. Ignore advisory noise only with recorded evidence; never dismiss another reviewer’s thread merely to make the PR green.
+-7. Apply the smallest coherent fix. Run the failing check locally when reproducible, then nearby and repository-required gates.
+-8. In an authorized update mode, review the exact diff, create an intentional commit, and push without force. Re-read the remote head SHA.
+-9. Monitor checks to a terminal state, then reload reviews and threads because a new push may create new findings.
+-10. Repeat only when new evidence or a changed head justifies another iteration.
++1. Resolve one exact repository, PR number, base branch, head branch, and head SHA.
++2. Read applicable `AGENTS.md`, branch protection, ownership rules, PR template, committed `.hehehe/pr-policy.json`, and the policy reference.
++3. Fetch current PR metadata, required checks, failed-job logs, review decisions, and every unresolved actionable thread. Do not rely on a stale summary.
++4. Record an iteration ledger in the active run: iteration, head SHA, check or thread identifier, verified cause, action, local evidence, pushed SHA, and resulting state.
++5. Verify each finding against actual code, lines, logs, and tests. Ignore advisory noise only with recorded evidence; never dismiss another reviewer’s thread merely to make the PR green.
++6. Apply the smallest coherent fix. Run the failing check locally when reproducible, then nearby and repository-required gates.
++7. In an authorized update mode, review the exact diff, create an intentional commit, and push without force. Re-read the remote head SHA.
++8. Monitor checks to a terminal state, then reload reviews and threads because a new push may create new findings.
++9. Repeat only when new evidence or a changed head justifies another iteration.
+ 
+ ## Ready Gate
+ 
+-Use the trusted completion verifier from `hehehe:resume` locally and the protected CI `completion-gate` against the exact PR head. Do not treat a Markdown report, locally edited verification JSON, or AI-authored policy approval as evidence. Required verification inputs changed by the PR need an independently reviewed baseline update; the implementation agent cannot waive the gate. Local completion and remote CI readiness are separate claims.
++Use the protected CI `completion-gate` against the exact PR head. Do not treat a Markdown report, locally edited verification JSON, or AI-authored policy approval as evidence. Required verification inputs changed by the PR need an independently reviewed baseline update; the implementation agent cannot waive the gate. Local completion and remote CI readiness are separate claims.
+ 
+ Declare `READY` only when all apply:
+ 
+@@ -54,7 +53,7 @@
+ 
+ Never use admin bypass, force push, delete another person’s branch, weaken required checks, forge approvals, dismiss reviews, or merge a different head SHA. Prefer platform auto-merge when checks or approvals are still legitimately pending.
+ 
+-After merging, verify the PR reports merged, record the merge commit and method, and report any post-merge check. Preserve the worktree and branch until a separate `hehehe:resume retire` request.
++After merging, verify the PR reports merged, record the merge commit and method, and report any post-merge check.
+ 
+ ## Stop Conditions
+ 
+diff -ru a/plugins/hehehe/skills/pr-loop/references/pr-policy.md b/plugins/hehehe/skills/pr-loop/references/pr-policy.md
+--- a/plugins/hehehe/skills/pr-loop/references/pr-policy.md
++++ b/plugins/hehehe/skills/pr-loop/references/pr-policy.md
+@@ -25,7 +25,7 @@
+ - Local edits are allowed only when the user requested a fix or an applicable workflow already authorizes implementation.
+ - Commit and push require a request to update, ready, or merge the exact PR, or `allow_push: true` in an applicable committed policy.
+ - Merge requires explicit current-request authority for the exact PR, or `allow_auto_merge: true` plus a request to execute the autonomous PR loop.
+-- `delete_branch_after_merge` never deletes a local worktree or branch. Branch cleanup remains separately authorized and must follow `hehehe:resume retire`.
++- `delete_branch_after_merge` never deletes a local worktree or branch. Branch cleanup remains separately authorized.
+ 
+ ## Failure classification
+ 
+diff -ru a/plugins/hehehe/skills/preflight/SKILL.md b/plugins/hehehe/skills/preflight/SKILL.md
+--- a/plugins/hehehe/skills/preflight/SKILL.md
++++ b/plugins/hehehe/skills/preflight/SKILL.md
+@@ -10,16 +10,15 @@
+ ## Checks
+ 
+ - Compare implementation against the active run's `done-criteria.md`, legacy `.hehehe/done-criteria.md`, roadmap, issue text, or user request.
+-- Use `hehehe:resume` in `status` mode. Confirm the current branch, registered worktree, runtime identity, and active run match the task record; verify tests ran from that path and unrelated source-worktree changes were not included accidentally.
++- Confirm the current branch, registered worktree, runtime identity, and active run match the task record; verify tests ran from that path and unrelated source-worktree changes were not included accidentally.
+ - Inspect changed files and relevant untouched integration points.
+ - Run the strongest practical verification commands.
+ - Use `hehehe:repository-knowledge` in `check` mode. Treat missing baseline, broken links, missing tracked documents, invalid sources, or stale source fingerprints as handoff gaps. Review warnings without inventing documentation.
+-- For non-trivial backend work, use `hehehe:backend-architecture`; for frontend work, use `hehehe:frontend-architecture`. Verify the selected project profile, recorded boundaries, and ownership decisions against the actual diff, then record the `hehehe:architecture-metrics` profile and coupling reports.
+-- Use `hehehe:observability` in `check` and, when executable, `verify` mode for affected workflows. Confirm runtime errors are explained, client error responses are safe and stable, structured backend evidence is correlatable, and full-stack tooling was not made a default dependency.
++- For frontend work, use `hehehe:frontend-architecture`. Verify the selected project profile, recorded boundaries, and ownership decisions against the actual diff.
+ - For UI, perform browser validation if available.
+ - When handing off an existing PR, use `hehehe:pr-loop` in `status` mode and verify its ready gate against the exact remote head SHA. Do not infer that local green checks mean the PR is merge-ready.
+ - List gaps in the active run's `final-report.md` when run state exists; otherwise use `.hehehe/PREFLIGHT-REPORT.md`.
+ 
+ If `--autofix` or equivalent intent is present, Codex fixes confirmed gaps directly. Claude can be used for a skeptical second pass, but Codex verifies every finding.
+ 
+-Verify the operator-pinned policy through `hehehe:resume` before completion. AI-authored criteria cannot replace mandatory checks. Report missing trust, protected-input changes, failed/unexecuted checks and expired/source-stale evidence as completion blockers.
++AI-authored criteria cannot replace mandatory checks. Report missing trust, protected-input changes, failed/unexecuted checks and expired/source-stale evidence as completion blockers.
+diff -ru a/plugins/hehehe/skills/resolve/SKILL.md b/plugins/hehehe/skills/resolve/SKILL.md
+--- a/plugins/hehehe/skills/resolve/SKILL.md
++++ b/plugins/hehehe/skills/resolve/SKILL.md
+@@ -9,17 +9,16 @@
+ 
+ ## Workflow
+ 
+-1. Use `hehehe:resume` in automatic mode. It selects or reuses the matching task workspace, assigns runtime identity, and initializes or resumes the matching run before edits.
+-2. Reproduce or inspect the failure in the selected workspace.
+-3. Trace the responsible code path.
+-4. Patch the smallest correct area.
+-5. Add or update focused tests when useful.
+-6. Rerun the failing check and nearby checks.
++1. Reproduce or inspect the failure in the selected workspace.
++2. Trace the responsible code path.
++3. Patch the smallest correct area.
++4. Add or update focused tests when useful.
++5. Rerun the failing check and nearby checks.
+ 
+-If the fix becomes a non-trivial application change, use the applicable `hehehe:backend-architecture` or `hehehe:frontend-architecture` skill before expanding the patch. Use `hehehe:architecture-metrics` to select the project profile, then apply its thresholds to the final diff.
++If the fix becomes a non-trivial application change, use the applicable `hehehe:frontend-architecture` skill before expanding the patch.
+ 
+-Switch to `hehehe:full-resolve` when the discovered work is no longer one focused repair—for example, it becomes a new feature, affects multiple deployable subsystems, changes a migration or public contract, or requires complete browser, review, documentation, and release-readiness gates. Preserve the same `hehehe:resume` workspace and run when switching.
++Switch to `hehehe:full-resolve` when the discovered work is no longer one focused repair—for example, it becomes a new feature, affects multiple deployable subsystems, changes a migration or public contract, or requires complete browser, review, documentation, and release-readiness gates.
+ 
+-Use `hehehe:observability` when the failure crosses a browser, API, backend, database, or external-service boundary. Correlate the failing request with protected backend evidence, and preserve stable error responses instead of exposing the underlying exception.
++Correlate the failing request with protected backend evidence, and preserve stable error responses instead of exposing the underlying exception.
+ 
+ Use Claude only for a second opinion if the root cause remains ambiguous after Codex investigation.
+Only in a/plugins/hehehe/skills: resume
+diff -ru a/plugins/hehehe/skills/review/SKILL.md b/plugins/hehehe/skills/review/SKILL.md
+--- a/plugins/hehehe/skills/review/SKILL.md
++++ b/plugins/hehehe/skills/review/SKILL.md
+@@ -14,22 +14,6 @@
+ 3. Brief change summary only after findings.
+ 4. Test gaps or residual risks.
+ 
+-For a non-trivial frontend or backend diff, use `hehehe:architecture-metrics` and include:
+-
+-- the project profile score, selected Lite/Standard/Strict profile, and selection source
+-- the selected profile's pass, improve, and fail ranges
+-- automated or raw dependency evidence available from the repository
+-- structural hard failures
+-- the highest 0-10 coupling score across changed architectural units
+-- evidence for every non-zero dimension
+-
+-For backend work, also use `hehehe:backend-architecture` and include:
+-
+-- responsibility-boundary or dependency-direction violations as findings
+-- unsafe or misplaced ORM/raw-SQL usage
+-- `hehehe:observability` contract violations on affected paths: unstable or missing error codes, raw internal failures exposed to clients, duplicate or unstructured error logging, missing request correlation, or sensitive data in logs
+-- hotspot-trigger observations only when they represent multiple responsibilities or measurable test/change-locality risk
+-
+ For frontend work, also use `hehehe:frontend-architecture` and include:
+ 
+ - FSD layer, slice, or public-API violations
+diff -ru a/plugins/hehehe/skills/subagent-resolve/SKILL.md b/plugins/hehehe/skills/subagent-resolve/SKILL.md
+--- a/plugins/hehehe/skills/subagent-resolve/SKILL.md
++++ b/plugins/hehehe/skills/subagent-resolve/SKILL.md
+@@ -9,7 +9,7 @@
+ 
+ Codex remains the lead engineer and owns task partitioning, the critical path, integration, verification, and the final result.
+ 
+-For integrated delivery, the lead owns the handoff and follows `hehehe:resume`, which defines the candidate, approval, and main-update rules. Workers never hand separate review worktrees to the user, and a worker's passing tests are not integrated readiness.
++Workers never hand separate review worktrees to the user, and a worker's passing tests are not integrated readiness.
+ 
+ For a bug with unclear ownership, delegate bounded read-only exploration of competing hypotheses, keep the fix on the critical path with the lead, and report a short root-cause note with the patch, verification result, and residual risk.
+ 
+@@ -18,11 +18,8 @@
+ 1. Read the applicable `AGENTS.md` files and preserve existing user changes.
+ 2. Read `.hehehe/vision.md`, `.hehehe/roadmap.md`, `.hehehe/done-criteria.md`, and `.hehehe/implementation-spec.md` when present.
+ 3. Require concrete scope, acceptance criteria, affected areas, and validation commands. If a material product decision is still open, run `hehehe:ideate` or ask only for the blocking decision before implementation.
+-4. Use `hehehe:resume` to select one task branch and worktree for the lead and all sub-agents, then initialize or continue the matching run inside it. Do not create one worktree per sub-agent by default.
+-5. Confirm the selected branch, worktree, runtime identity, and active run artifacts before partitioning work.
+-6. For non-trivial application work, use `hehehe:architecture-metrics` before task partitioning and lock the project profile plus its coupling thresholds.
+-7. For non-trivial backend work, use `hehehe:backend-architecture` before task partitioning and lock responsibility boundaries and data-access choices.
+-8. For non-trivial frontend work, use `hehehe:frontend-architecture` before task partitioning and lock FSD ownership, state/API boundaries, and styling choice.
++4. Confirm the selected branch, worktree, runtime identity, and active run artifacts before partitioning work.
++5. For non-trivial frontend work, use `hehehe:frontend-architecture` before task partitioning and lock FSD ownership, state/API boundaries, and styling choice.
+ 
+ ## Coordination Workflow
+ 
+@@ -36,7 +33,7 @@
+ 8. Inspect every returned diff, file, log, and test result. Treat sub-agent summaries as claims to verify, not completion evidence.
+ 9. Integrate in dependency order, resolve overlaps deliberately, and run the strongest applicable build, test, lint, typecheck, and browser checks.
+ 10. Compare the integrated result against every done criterion. Update the active run artifacts and report residual risks.
+-11. For non-trivial application work, run the applicable backend/frontend completion gate and `hehehe:architecture-metrics` on the integrated diff; component-level scores do not replace the final integrated score.
++11. For non-trivial application work, run the applicable backend/frontend completion gate on the integrated diff; component-level scores do not replace the final integrated score.
+ 
+ ## Sub-Agent Task Contract
+ 
+Only in a: scripts
