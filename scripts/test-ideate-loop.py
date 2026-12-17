@@ -43,6 +43,9 @@ if behavior.get("stdin_eof") and sys.stdin.read():
     sys.exit("stdin carries the driver's input")
 with config_path.with_name("calls-" + packet["task"]).open("a", encoding="utf-8") as calls:
     calls.write(json.dumps(sys.argv[2:]) + "\n")
+if "runs" in behavior:  # one behavior per run of the task, the last one repeating
+    run = len(config_path.with_name("calls-" + packet["task"]).read_text(encoding="utf-8").splitlines())
+    behavior = behavior["runs"][min(run, len(behavior["runs"])) - 1]
 if "exit_now" in behavior:  # an engine that stops at once, as on a usage limit
     print("API Error: 429 usage limit reached", file=sys.stderr)
     sys.exit(behavior["exit_now"])
@@ -63,7 +66,8 @@ def commit(files, message):
 source = (packet["inputs_sha"] if behavior.get("check_only")
           else commit(config["products"][behavior["product"]], "implement " + packet["task"]))
 submission = {"schema_version": 1, "task": packet["task"], "source_sha": source, "summary": "done (informational)",
-              "assumptions": behavior.get("assumptions", ["fixture assumption for " + packet["task"]]), "blockers": behavior.get("blockers", [])}
+              "assumptions": behavior.get("assumptions", ["fixture assumption for " + packet["task"]]), "blockers": behavior.get("blockers", []),
+              "record": behavior.get("record", [])}
 if behavior.get("runner", True):
     checked = subprocess.run(packet["runner"], check=True, capture_output=True, text=True, encoding="utf-8")
     submission["runner_results"] = [json.loads(checked.stdout)["result"]]
@@ -80,6 +84,8 @@ if behavior.get("scratch"):
     (pathlib.Path(packet["scratch"]) / "build-output").write_text("disposable", encoding="utf-8")
 if behavior.get("change_after_review"):
     submission["source_sha"] = commit({"late.txt": "late change\n"}, "change after checks and review")
+if behavior.get("residue"):
+    (work / "residue.txt").write_text("left by a run that handed its task back", encoding="utf-8")
 if behavior.get("detach"):
     git("checkout", "-q", "--detach")
 if behavior.get("nested_repository"):  # left under an ignored path, so cleanup after merge keeps the task tree
@@ -174,6 +180,8 @@ GREET_CHECK = {"argv": [sys.executable, "-c", "from greeting import greet; asser
 APP_CHECK = {"argv": [sys.executable, "app.py", "Ada", "Lin"], "stdout_contains": ["Hello, Ada!", "Hello, Lin!"], "contract_refs": ["R1"]}
 NOTES_CHECK = {"argv": [sys.executable, "-c", "import pathlib; assert pathlib.Path('notes.txt').read_text() == 'notes\\n'; print('notes ok')"],
                "stdout_contains": ["notes ok"], "contract_refs": ["R1"]}
+PARKED = {"product": "bad-greeting", "runner": False, "review": False, "residue": True,
+          "blockers": [{"kind": "parked", "detail": "greet names its reader; cases: Ada, Lin"}]}
 TODO_CHECK = {"argv": [sys.executable, "-c", "import pathlib; assert pathlib.Path('todo.txt').read_text() == 'todo\\n'; print('todo ok')"],
               "stdout_contains": ["todo ok"], "contract_refs": ["R1"]}
 CHAIN = [("t1", [], "Greeting interface 인사", [GREET_CHECK]), ("t2", ["t1"], "Greeting app [cli]", [APP_CHECK])]
@@ -2966,6 +2974,107 @@ class LoopFixture(unittest.TestCase):
         tasks = self.tasks(self.drain())
         self.assertEqual({identity: task["result"] for identity, task in tasks.items()}, {"aa.t1": "accepted", "aa.t2": "accepted", "bb.t1": "accepted"})
         self.assertEqual((self.calls("aa.t1"), self.calls("aa.t2"), self.calls("bb.t1")), (2, 1, 1))
+
+    def test_a_parked_task_releases_its_loop_and_the_next_drain_rebuilds_it(self):
+        # Prediction: aa.t1 hands its slice back, so the independent aa.t2 still runs and is accepted; once nothing else can
+        # run, the same drain rebuilds aa.t1 once in a fresh run, which hands it back too, and the drain ends WAITING with
+        # aa.t1 pending, its invariant and cases named, no terminal commit, and its dependent pending. The next drain by
+        # itself rebuilds aa.t1 from aa.t2's source, without the earlier runs' commits or files and with their cases among
+        # its obligations, and the loop is ACCEPTED. Before: aa.t1 stayed active and held aa.t2 and aa.t3 in every drain.
+        self.plan("aa", [CHAIN[0], ("t2", [], "Notes", [NOTES_CHECK]), ("t3", ["t1", "t2"], "Greeting app", [APP_CHECK])],
+                  {"aa.t1": PARKED, "aa.t2": {"product": "notes"}, "aa.t3": {"product": "app"}})
+        result = self.drain()
+        tasks, folder = self.tasks(result), self.receipt_path("aa.t1").parent
+        self.assertEqual((result["status"], {identity: task["result"] for identity, task in tasks.items()}),
+                         ("WAITING", {"aa.t1": "pending", "aa.t2": "accepted", "aa.t3": "pending"}))
+        self.assertEqual((self.calls("aa.t1"), self.calls("aa.t2"), tasks["aa.t1"].get("terminal")), (2, 1, None))
+        self.assertIn("parked: greet names its reader; cases: Ada, Lin", tasks["aa.t1"]["reason"])
+        self.assertIn(tasks["aa.t1"]["reason"], self.report("aa"))
+        status = self.cli("status", "--repo", self.anchor)
+        self.assertEqual((status["blockers"][0], status["next"]), ("aa.t1: " + tasks["aa.t1"]["reason"], "aa.t1"))
+        parked = sorted(folder.glob("submission.parked-*.json"))
+        self.assertEqual(len(parked), 2)
+        self.behaviors["aa.t1"] = {"product": "greeting"}
+        tasks = self.tasks(self.drain())
+        self.assertEqual({identity: task["result"] for identity, task in tasks.items()}, dict.fromkeys(("aa.t1", "aa.t2", "aa.t3"), "accepted"))
+        t1, t2, t3 = (self.receipt(f"aa.{task}") for task in ("t1", "t2", "t3"))
+        self.assertEqual((t1["baseline"], t1["allocated_from"]["source_sha"], t3["baseline"]), (t2["source_sha"], t2["source_sha"], t1["source_sha"]))
+        self.assertEqual(self.g("log", "--format=%s", f"{t2['source_sha']}..{t1['source_sha']}").splitlines(),
+                         ["implement aa.t1", "devlyn loop: inputs for aa.t1"])
+        obligations = " ".join(json.loads((folder / "packet.json").read_text(encoding="utf-8"))["obligations"])
+        self.assertTrue(all(str(path) in obligations for path in parked), obligations)
+        self.assertIn("- Whole-loop acceptance: ACCEPTED\n", self.report("aa"))
+
+    def test_a_fresh_run_in_the_same_drain_can_settle_a_parked_task(self):
+        # Prediction: where writers cannot be observed too, as on native Windows, a slice handed back once is rebuilt by a
+        # fresh run of the same drain, and that success closes it: both tasks accepted, no reason or question left.
+        self.plan("aa", CHAIN, {"aa.t1": {"runs": [PARKED, {"product": "greeting"}]}, "aa.t2": {"product": "app"}})
+        self.assertEqual({identity: (task["result"], task.get("reason")) for identity, task in self.tasks(self.drain(unobservable=True)).items()},
+                         {"aa.t1": ("accepted", None), "aa.t2": ("accepted", None)})
+        self.assertEqual((self.calls("aa.t1"), self.calls("aa.t2")), (2, 1))
+
+    @unittest.skipIf(os.name == "nt", "writer observation requires POSIX")
+    def test_a_parked_task_starts_over_only_once_its_writers_stopped(self):
+        # Prediction: while a child of the run that handed aa.t1 back holds a file of its worktree, aa.t2 runs all the same
+        # and the rebuild waits, naming that process and leaving the worktree as it was. Once the child has ended, the next
+        # drain rebuilds aa.t1.
+        self.plan("aa", [CHAIN[0], ("t2", [], "Notes", [NOTES_CHECK]), ("t3", ["t1", "t2"], "Greeting app", [APP_CHECK])],
+                  {"aa.t1": dict(PARKED, linger=True), "aa.t2": {"product": "notes"}, "aa.t3": {"product": "app"}})
+        release, ended = self.config.with_name("linger-release"), self.config.with_name("linger-ended")
+        self.addCleanup(release.touch)
+        tasks, receipt = self.tasks(self.drain()), self.receipt("aa.t1")
+        self.assertEqual(({identity: task["result"] for identity, task in tasks.items()}, self.calls("aa.t1")),
+                         ({"aa.t1": "pending", "aa.t2": "accepted", "aa.t3": "pending"}, 1))
+        self.assertIn("task-complete restart: active process ", tasks["aa.t1"]["reason"])
+        self.assertTrue((Path(receipt["worktree"]) / "residue.txt").exists())
+        release.touch()
+        deadline = time.monotonic() + 30
+        while not ended.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        self.behaviors["aa.t1"] = {"product": "greeting"}
+        self.assertEqual({task["result"] for task in self.tasks(self.drain()).values()}, {"accepted"})
+
+    def test_a_parked_task_survives_an_interruption_at_each_step(self):
+        # Prediction: the drain stopped while it parks aa.t1 or while it starts it over still rebuilds it in a later drain,
+        # from a clean start, and accepts the loop. The steps are the parked submission's rename and, in the fresh start, the
+        # old packet's removal and the receipt's new baseline (stopped before and after it is saved).
+        for number, (step, name) in enumerate((("rename", "submission.json"), ("rename-after", "submission.json"), ("replace", "receipt.json"),
+                                               ("replace-after", "receipt.json"), ("unlink-after", "packet.json"))):
+            with self.subTest(step=step, name=name):
+                loop = f"c{number}"
+                self.plan(loop, CHAIN, {f"{loop}.t1": PARKED, f"{loop}.t2": {"product": "app"}})
+                if name != "submission.json":
+                    self.drain()
+                argv = self.drain_argv()
+                crashed = subprocess.run([sys.executable, "-c", CRASH, step, name, *argv[1:]], cwd=self.root, env=self.env,
+                                         capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(crashed.returncode, 9, crashed.stdout + crashed.stderr)
+                self.behaviors[f"{loop}.t1"] = {"product": "greeting"}
+                for _ in range(2):
+                    tasks = self.tasks(self.drain())
+                self.assertEqual([tasks[f"{loop}.{task}"]["result"] for task in ("t1", "t2")], ["accepted", "accepted"], tasks)
+                source = self.receipt(f"{loop}.t1")["source_sha"]
+                self.assertNotIn("residue.txt", self.g("ls-tree", "--name-only", source).splitlines())
+
+    @unittest.skipIf(os.name == "nt", "fake gh and transport wrappers are POSIX shell scripts")
+    def test_a_parked_carrier_hands_the_plan_to_the_next_task(self):
+        # Prediction: the parked carrier publishes nothing; the next task carries the package instead and merges, its PR
+        # holding the review line it submitted; the next
+        # drain starts the parked task over from the remote base that holds it, so its PR changes its product and its own row.
+        bare, data = self.remote(pending=False)
+        self.plan("cp", [CHAIN[0], ("t2", [], "Notes", [NOTES_CHECK]), ("t3", ["t1", "t2"], "Greeting app", [APP_CHECK])],
+                  {"cp.t1": PARKED, "cp.t2": {"product": "notes", "record": ["Review 1: clean"]}, "cp.t3": {"product": "app"}}, delivery="auto")
+        tasks = self.tasks(self.drain(local=False))
+        self.assertEqual({identity: task["result"] for identity, task in tasks.items()}, {"cp.t1": "pending", "cp.t2": "accepted", "cp.t3": "pending"})
+        carried, = json.loads(data.read_text(encoding="utf-8"))["prs"]
+        self.assertEqual((carried["headRefName"], carried["body"].splitlines()[1:]), ("devlyn/cp/t2", ["", "Review 1: clean"]))
+        self.behaviors["cp.t1"] = {"product": "greeting"}
+        self.drain(local=False)
+        receipt = self.receipt("cp.t1")
+        self.assertEqual((receipt["delivery"], self.remote_rows(bare)), ("COMPLETE", {"cp.t1": "x", "cp.t2": "x", "cp.t3": "x"}))
+        self.assertEqual(self.g("diff", "--name-only", receipt["baseline"], receipt["publish_sha"]).splitlines(),
+                         ["docs/specs/cp/queue.md", "greeting.py"])
 
     def test_status_names_the_runs_of_an_executor_that_left_nothing(self):
         # Prediction (round B, D2): status shows no aa.t1 line before any drain; after each drain whose executor exits 1

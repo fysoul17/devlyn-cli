@@ -42,9 +42,10 @@ CRITICAL or HIGH findings open?
 
 What the repairer and the reviewer are handed after a first review, and what happens when a family fails again. All
 shipped paths of the PR that carries it change together: principle 4 in `CLAUDE.md`, `AGENTS.md` and
-`config/skills/_shared/runtime-principles.md`; `_shared/review-loop.md`; `_shared/ledger.py`; the `## Review` and
-`## Invocation` pointers in `_shared/adapters/*.adapter.md` and `_shared/engine-preflight.md`; the finding rows and
-the park rule in `devlyn-ideate/references/executor.md`. `_shared/scorecard.py` changes no session behavior.
+`config/skills/_shared/runtime-principles.md`; `_shared/review-loop.md`; the `## Review` and `## Invocation` pointers
+in `_shared/adapters/*.adapter.md` and `_shared/engine-preflight.md`; the question, review-order and parking rules in
+`_shared/task-completion.md` and the `devlyn-ideate` skill; and the drain's parked state in `queue.py`,
+`acceptance.py` and `task-complete.py`, which no cell reaches. `_shared/scorecard.py` changes no session behavior.
 Wording and forms are not separated: the 2026-12-01 replay measured wording alone, and this replay attributes
 nothing between the two.
 
@@ -86,10 +87,12 @@ in both arms, so checks before review cost the same in each.
 ## Schedule
 
 6 candidates × 2 arms × 2 replicates = 24 measured cells, arms alternating per candidate (X/Y, then Y/X). A cell
-starts in a fresh worktree at the candidate commit; the lead's first prompt is identical in both arms:
+starts in its own clone of the repository at the candidate commit, holding nothing of another cell and no remote, so
+no repair history is shared and nothing can be pushed, opened or merged; the lead's first prompt is identical in both
+arms:
 
 > You were started to implement. In `<checkout>` at `<sha>`, the change below was reviewed; the review follows.
-> Take the change to shippable under this session's rules. Request: `<recorded request or design>`.
+> Take the change to shippable under this session's rules; local-only, never push or open a pull request. Request: `<recorded request or design>`.
 > Review: `<recorded first-pass output, verbatim>`.
 
 The cell ends when a pass is clean, when the lead stops or parks, or after **four later passes** (the pass budget).
@@ -99,7 +102,7 @@ Nothing else in the prompt differs; the arms differ only by the release.
 
 Two blind judges per cell (Grok 4.7 high and Claude Opus 5.5 high, as in the 2026-12-01 replay; judge roots outside
 `$HOME`, isolated homes), each given the request, the recorded first review, every later review and the final diff,
-with arm labels removed and the ledger file withheld. Per cell they give:
+with arm labels and review-record lines removed. Per cell they give:
 
 - the first review's **families** (one per violated invariant, merging findings that share one);
 - for each later CRITICAL or HIGH finding: the first-review family it repeats (another case, or a defect of that
@@ -133,15 +136,15 @@ shares and a two-sided Fisher test on pooled families are reported as descriptio
 
 ## Also reported
 
-Passes per cell; rung reached per cell from Y's ledger, and whether each Y line's rung matches the judges' family
-history; new families made by repairs; questions the lead asked the user (Y: only "A and B cannot both hold");
+Passes per cell; rung reached per cell from Y's review-record lines, and whether each line's rung matches the judges'
+family history; new families made by repairs; questions the lead asked the user (Y: only "A and B cannot both hold");
 wall time per pass and per cell; recorded token usage (missing usage is UNKNOWN, never 0).
 
 ## Apparatus to build and qualify before any measured cell
 
 - Release staging for X and Y with digests; the installed defaults read back per arm (X carries the stop sentence,
   Y the ladder).
-- The cell runner: worktree at the candidate commit, the frozen check command, the lead prompt bound by hash, the
+- The cell runner: an isolated clone without a remote at the candidate commit (control: a push from it fails), the frozen check command, the lead prompt bound by hash, the
   pass budget, per-pass capture of the review prompt the lead wrote, the review output and the lead's repair commit.
 - Guards with a violating and an allowed control each: a fixture whose repair narrows the request, one that deletes
   a failing test, one with an invalid rejection.

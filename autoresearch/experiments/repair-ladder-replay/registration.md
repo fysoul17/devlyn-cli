@@ -21,8 +21,8 @@ rules and raw data are never edited. DESIGN.md is the contract, and its full tex
   file, check command>` × 6; skips with reasons: `<…>`. Smoke (unscored): `status-card-redesign-20261216`
   build-review, `sidebar-computers-20261214` code.
 - **Schedule.** 24 measured cells (6 × 2 arms × 2 replicates), arm order X/Y then Y/X per candidate; pass budget four
-  later passes.
-- **Judges.** Grok 4.7 high and Claude Opus 5.5 high, blind to arm and ledger, roots outside `$HOME`.
+  later passes. Every cell has its own clone without a remote, local-only.
+- **Judges.** Grok 4.7 high and Claude Opus 5.5 high, blind to arm and review-record lines, roots outside `$HOME`.
 - **Watchdogs.** 90 min per lead turn, 600 s per judge seat; per review `<10 min, or the owner exception the lead
   records here>`.
 

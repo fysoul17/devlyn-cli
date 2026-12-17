@@ -8,19 +8,19 @@ Read what the project already answers before asking: the code paths, tests and c
 
 ## What to ask
 
-Only an answer that changes authorized behavior, scope, data semantics, acceptance or delivery:
+Only what the question policy allows: two requirements that cannot both hold, or missing authority. Look for them in:
 
-- **Behavior** — the exact input, output and failure a user observes. An unspecified user-visible detail alone is not material ambiguity; apply the autonomous policy's boundary.
+- **Behavior** — the exact input, output and failure a user observes. An unspecified user-visible detail alone is yours to decide and record.
 - **Scope** — what may change and what must not.
 - **Data semantics** — persisted state, ordering, idempotency, migration.
 - **Acceptance** — the smallest decisive check for each requirement.
 - **Delivery** — local-only, PR or merge.
 
-Lead with the recommendation and its consequence, for example: "Should `--lang fr` exit 1 naming the rejected code? Recommended: yes, so bad input stays visible instead of silently falling back to English." Decide preferences the user has no stake in.
+Lead with the recommendation and its consequence, for example: "Should the migration delete drafts it cannot convert? Recommended: no, keep them beside the new store, because a deletion cannot be undone." Decide everything else and record it.
 
 ## Autonomous planning
 
-With `--autonomous`, or when a drain plans a legacy row, take only the defaults the autonomous policy allows and record each once under `## Decisions and assumptions`. Material ambiguity stops planning with its concrete question.
+With `--autonomous`, or when a drain plans a legacy row, take only the defaults the autonomous policy allows and record each once under `## Decisions and assumptions`. What it leaves to the user stops planning with its concrete question.
 
 ## Tasks and checks
 

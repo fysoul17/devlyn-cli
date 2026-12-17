@@ -31,9 +31,9 @@ at the start are the user's work in progress: preserve them, and continue unless
 their ownership or the task's dependence on them is unclear. Re-read a file
 before overwriting it, and check `git status` and the diff at verification and
 commit points. On changes you cannot explain, stop writing to the shared
-checkout and ask whether to continue there or isolate. With no one to ask, move
-only your own edits, and only when the task's context can be rebuilt in the
-worktree; otherwise leave the checkout as it is and report the task blocked.
+checkout, leave them as they are and isolate, moving only your own edits. When
+the task's context cannot be rebuilt in a worktree, continuing is not yours to
+decide: ask, or with no one to ask leave the checkout and report the task blocked.
 Isolation changes the work location, not delivery scope. Allocate for the
 resolved delivery policy and reuse that worktree when suitable. A local receipt remains local; later
 publication requires a fresh publication allocation, candidate and acceptance.
@@ -47,7 +47,7 @@ BLOCKED:skill-source-unresolved; a missing task-complete.py is
 BLOCKED:shared-dir-unresolved. Never select another installation.
 
 For direct delivery, run the bound task-complete.py after completing the request's
-edits and checks, before committing the delivery candidate. Allocate before
+edits, before committing the delivery candidate. Allocate before
 editing when concurrency requires isolation; if isolation is unavailable, do
 not write to the shared checkout.
 
@@ -104,10 +104,9 @@ belongs to this task and its prerequisites exist in the candidate baseline. Othe
 delta; if attribution or independence from unshipped work is unclear, preserve
 the checkout and report delivery blocked.
 
-Review the resulting candidate diff and verify that candidate. Reuse prior
-check evidence only when the checked source and relevant execution inputs are
-unchanged; changed bases, conflict resolutions or other relevant differences
-require the affected checks again.
+Reuse prior check evidence only when the checked source and relevant execution
+inputs are unchanged; changed bases, conflict resolutions or other relevant
+differences require the affected checks again.
 
 Keep the original edits through pending or failed delivery; only reconciliation
 removes them. Preserve all other work and report anything left behind.
@@ -151,14 +150,19 @@ inputs when needed; cleanup is not an instruction to restart parked work.
 
 ## Accept a scoped commit
 
-In the allocated worktree, finish the candidate's decisive checks and diff
-review, then stage and commit only accepted task changes. The helper never
-stages product files. Write a
-root acceptance file in the task worktree (`.devlyn/acceptance.json`):
+In the allocated worktree, stage and commit only the task's changes: that commit
+is the candidate. Run its decisive checks on it, then review that commit
+([review-loop.md](review-loop.md)); a repair is a new commit, in the same order. The
+helper never stages product files. Write a
+root acceptance file in the task worktree (`.devlyn/acceptance.json`), `record` holding the
+review lines the pull request carries:
 
 ```json
-{"kind":"direct","task":"<task identity>","source_sha":"<full commit>","checks":[{"command":"<actual check>","evidence":".devlyn/checks.log"}]}
+{"kind":"direct","task":"<task identity>","source_sha":"<full commit>","checks":[{"command":"<actual check>","evidence":".devlyn/checks.log"}],"record":["Review 1: clean"]}
 ```
+
+When one slice of the request cannot pass review, ship the independent ones as their own
+pull requests and park only that slice, as review-loop.md says.
 
 The owner accepts these checks; the helper preserves evidence bytes and does
 not independently prove the assertions. Acceptance binds exact source and

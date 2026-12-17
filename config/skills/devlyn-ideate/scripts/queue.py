@@ -812,7 +812,7 @@ def derive_state(anchor, common, row, claims, rev):
             marks = [r["mark"] for r in parse_queue(show(anchor, receipt["publish_sha"], receipt["queue"]["file"]) or b"") if r["identity"] == identity]
             require(marks == ["x" if result == "accepted" else "F"], f"{identity}: terminal commit {receipt['publish_sha']} does not carry its {result} mark")
         require(result != "failed" or receipt["acceptance"]["reasons"], f"receipt {path}: failed acceptance has no reason")
-    packet = path.parent / "packet.json"
+    packet, named = path.parent / "packet.json", []
     if packet.exists():
         bound = read_json(packet)
         require(isinstance(bound, dict) and not acceptance()["PACKET_KEYS"] - bound.keys(), f"{packet}: malformed task packet")
@@ -826,8 +826,9 @@ def derive_state(anchor, common, row, claims, rev):
             require(bound.get(key) == str(expected), f"{packet}: malformed or conflicting {key} path")
         require(isinstance(bound["inputs_sha"], str) and SHA_RE.fullmatch(bound["inputs_sha"]), f"{packet}: malformed inputs commit")
         require(bound.get("delivery") in ("local-only", "auto", "pr"), f"{packet}: malformed delivery")
-        for key in ("requirements", "review_requirements"):
-            require(isinstance(bound[key], list) and all(isinstance(item, str) for item in bound[key]), f"{packet}: malformed {key}")
+        named = bound.get("handed_back", [])
+        for key, value in (("requirements", bound["requirements"]), ("review_requirements", bound["review_requirements"]), ("handed_back", named)):
+            require(isinstance(value, list) and all(isinstance(item, str) for item in value), f"{packet}: malformed {key}")
         for key in ("contract", "expected", "meta"):
             entry = bound[key]
             require(isinstance(entry, dict) and isinstance(entry.get("path"), str) and isinstance(entry.get("sha256"), str)
@@ -842,7 +843,21 @@ def derive_state(anchor, common, row, claims, rev):
                 # Drain fails this task alone; the revision is planned as a new task.
                 state["inputs_changed"] = f"inputs-changed: {rel} changed after its inputs were committed; plan the revision as a new task"
     state.update(kind=result or "active", path=path, receipt=receipt)
+    back = [] if result or receipt.get("status") == "ABANDONED" else handed_back(path.parent)
+    if len(back) > len(named):
+        state.update(kind="pending", parked=parked_reason(Path(back[-1])))
     return state
+
+
+def handed_back(folder):
+    """The submissions by which runs of a task handed it back (kind `parked`), oldest first. One that the packet does not
+    name parks the task: it holds neither its loop nor the loop's package, and its next run starts over."""
+    return [str(folder / f"submission.parked-{number}.json") for number in range(1, len(list(folder.glob("submission.parked-*.json"))) + 1)]
+
+
+def parked_reason(path):
+    causes = "; ".join(one_line(blocker["detail"]) for blocker in read_json(path)["blockers"])
+    return f"parked: {causes} (see {path}); the next drain rebuilds it"
 
 
 def view(anchor, common, local_only=False, *, pure=False):
@@ -943,7 +958,8 @@ def carrier(v, loop):
     """The auto/pr task whose undelivered, unfailed PR carries the loop's package, which its base lacked (loop.md step 2)."""
     return None if is_local(v, loop) else next((
         row["identity"] for row in v["rows"] if row.get("loop") == loop and (state := v["states"][row["identity"]])["receipt"]
-        and state["kind"] != "failed" and not delivered(state["receipt"]) and show(v["anchor"], state["receipt"]["baseline"], loop_queue(loop)) is None), None)
+        and state["kind"] not in ("failed", "pending") and not delivered(state["receipt"])
+        and show(v["anchor"], state["receipt"]["baseline"], loop_queue(loop)) is None), None)
 
 
 def waiting(v, row):
@@ -988,7 +1004,8 @@ def next_task(v, attempted):
     """Earliest unsettled receipt first, then the earliest eligible pending row in physical order."""
     for row in v["rows"]:
         state = v["states"].get(row["identity"])
-        if state and state["receipt"] and row["identity"] not in attempted and "invalid" not in state and not recovery_barrier(v, row) and (
+        if state and state["receipt"] and row["identity"] not in attempted and "invalid" not in state and state["kind"] != "pending" \
+                and not recovery_barrier(v, row) and (
                 state["kind"] == "active" or not state["receipt"].get("queue") or state["receipt"].get("delivery") not in SETTLED):
             return row
     return next((row for row in v["rows"] if row["identity"] not in attempted and v["states"].get(row["identity"], {}).get("kind") == "pending"
@@ -1000,7 +1017,7 @@ def annotate(v, refused):
     active task's executor left."""
     for row in v["rows"]:
         state = v["states"].get(row["identity"])
-        if state and (reason := refused.get(row["identity"]) or state["kind"] == "pending" and waiting(v, row)
+        if state and (reason := refused.get(row["identity"]) or state.get("parked") or state["kind"] == "pending" and waiting(v, row)
                      or recovery_barrier(v, row) or executor_left_nothing(state)):
             state["waiting"] = reason
 
@@ -1169,9 +1186,9 @@ def instruction_drift(anchor, rev, *, pure=False):
 
 
 def allocate(v, row, opts):
-    """Allocate the task's owned worktree, or return why it waits: origin names no GitHub repository, its base is not the
-    default, or its refreshed remote base holds another version of the loop's package or lacks the checkout's instructions
-    (waiting() checks a local start before selection)."""
+    """Allocate the task's owned worktree, where a parked task starts over, or return why it waits: origin names no GitHub
+    repository, its base is not the default, or its refreshed remote base holds another version of the loop's package or
+    lacks the checkout's instructions (waiting() checks a local start before selection)."""
     identity, loop, task = row["identity"], row["loop"], row["task"]
     package = v["packages"][loop]
     manifest = package["manifest"]
@@ -1214,6 +1231,13 @@ def allocate(v, row, opts):
     if values["start"] and (drift := instruction_drift(anchor, start)):
         return (f"the installed instructions ({drift}) in this checkout differ from those in its start commit {start}, so it would run "
                 f"without them; commit them and push them to origin/{manifest['base_ref']}")
+    if v["states"][identity].get("parked"):
+        path = receipt_path(common, identity)
+        for name in ("packet.json", "submission.json"):  # Without its packet it stays parked until the new one names its runs.
+            path.with_name(name).unlink(missing_ok=True)
+        task_complete("restart", receipt=str(path), **{key: values[key] for key in ("local_base", "from_receipt", "start")})
+        progress(identity, f"started over in {values['worktree']}")
+        return None
     result = task_complete("allocate", exclude_receipts=v["invalid_receipts"], warnings=opts.warnings, **values)
     progress(identity, f"allocated {result['worktree']}")
     return None
@@ -1243,6 +1267,7 @@ def ensure_packet(v, row, path, receipt):
     def identity_of(rel):
         return {"path": str(worktree / rel), "sha256": hashlib.sha256(show(worktree, inputs, rel)).hexdigest()}
 
+    back = handed_back(path.parent)
     packet = {
         "schema_version": 2, "task": identity, "title": spec["title"], "kind": spec["kind"],
         "worktree": str(worktree), "branch": branch, "receipt": str(path), "scratch": str(path.parent / "scratch"),
@@ -1259,7 +1284,9 @@ def ensure_packet(v, row, path, receipt):
         "evidence_dir": str(worktree / ".devlyn" / "loop"),
         "submission": str(path.parent / "submission.json"),
         "runner": [sys.executable, str(Path(__file__).with_name("acceptance.py")), "run", "--packet", str(packet_path)],
-        "obligations": OBLIGATIONS,
+        "handed_back": back,
+        "obligations": [*OBLIGATIONS, *([f"Earlier runs handed this task back: rebuild it from this contract and the invariants and cases "
+                                        f"in {', '.join(back)}, not from their code."] if back else [])],
     }
     instructions = packet["methodology"]
     binding = harness_call("read_binding", v["common"])
@@ -1377,10 +1404,16 @@ def ensure_submission(identity, packet_path, packet, executor, checkout=None):
 
 
 def retire_retryable(packet, submission):
-    """Adopt a stopped executor's submission, unless only infrastructure blocks it (a kind earlier instructions offered):
-    once its writers are observed to have stopped, that one is kept under a retired name, so no later drain adopts it,
-    and the task waits for the next drain. While a writer is active it waits in place."""
-    if acceptance()["infrastructure_causes"](packet, submission) is None:
+    """Adopt a stopped executor's submission, unless it hands the task back, which parks the task at once (handed_back), or
+    only infrastructure blocks it (a kind earlier instructions offered): once its writers are observed to have stopped,
+    that one is kept under a retired name, so no later drain adopts it, and the task waits for the next drain. While a
+    writer is active it waits in place."""
+    if acceptance()["sole_causes"](packet, submission, acceptance()["PARKED"]):
+        kept = submission.with_name(f"submission.parked-{len(handed_back(submission.parent)) + 1}.json")
+        submission.rename(kept)
+        raise Waiting(parked_reason(kept))
+    infrastructure = acceptance()["INFRASTRUCTURE"]
+    if acceptance()["sole_causes"](packet, submission, infrastructure) is None:
         return None
     helper = shared("task-complete")
     try:
@@ -1390,7 +1423,7 @@ def retire_retryable(packet, submission):
                       "stop the named writer (an editor or shell open in the task worktree counts), then drain again") from exc
     except (helper["CompletionError"], OSError):
         return None  # Unobservable: another run could start beside a live writer, so the blocker fails the task.
-    causes = acceptance()["infrastructure_causes"](packet, submission)  # As it stands now: a writer may have replaced it.
+    causes = acceptance()["sole_causes"](packet, submission, infrastructure)  # As it stands now: a writer may have replaced it.
     if causes is None:
         return None
     retired = next(path for number in itertools.count(1)
@@ -1446,7 +1479,7 @@ def advance(v, row, opts):
     local = is_local(v, row["loop"])
     if opts.local_only and not local:
         return published(v, row["loop"])
-    if not path.exists() and (refused := allocate(v, row, opts)):
+    if (not path.exists() or state.get("parked")) and (refused := allocate(v, row, opts)):
         return refused
     receipt = read_json(path)
     if receipt.get('status') == 'ABANDONED':
@@ -1676,14 +1709,22 @@ def drain(args):
     args.keep_root = Path(args.worktree_root).resolve() if args.worktree_root else None
     args.worktree_root = args.keep_root or anchor.parent / ".devlyn-worktrees" / anchor.name
     with lock(common, "drain.lock", blocking=False):
-        attempted, last, status, reason, refused = set(), None, "DRAINED", None, {}
+        attempted, rebuilt, last, status, reason, refused = set(), set(), None, "DRAINED", None, {}
         try:
             while True:
                 last = view(anchor, common, args.local_only)
                 row = next_task(last, attempted)
                 if row is None:
-                    break
+                    # Nothing else can run: a task handed back in this drain is rebuilt once by a fresh run.
+                    again = {identity for identity in attempted - rebuilt if last["states"][identity].get("parked")}
+                    if not again:
+                        break
+                    attempted -= again
+                    continue
                 attempted.add(row["identity"])
+                refused.pop(row["identity"], None)
+                if last["states"][row["identity"]].get("parked"):
+                    rebuilt.add(row["identity"])
                 try:
                     wait = advance(last, row, args)
                 except Waiting as exc:
