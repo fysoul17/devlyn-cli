@@ -49,6 +49,8 @@ The Devlyn defaults carry the North Star, seven principles (no workaround, no ov
 intent  →  direct work under the Devlyn defaults, or an ideate loop  →  ship
 ```
 
+Review runs without a person in the loop. A finding is one violated invariant, repaired with every case at the one place it must hold; a family of findings that comes back is not patched again: its mechanism is replaced, then the slice is rebuilt fresh, then it is parked (not shipped, retried later) while the rest moves on. Agents ask you only when two of your requirements cannot both hold. Each change keeps a ledger of its findings in the repository's Git directory, and `python3 .agents/skills/_shared/scorecard.py` (in any installed skills folder) prints the week's numbers: merges per day, hours from first commit to merge, size, fix commits, and from the ledger how often a first review is clean and how often a family comes back.
+
 Non-Claude agents (Codex / omp / Pi / Grok): the default choice installs the skills for them. In Codex / omp / Pi, use `$devlyn-ideate`; in Grok, use `/devlyn-ideate`, the same slash-command form as Claude Code. A drain from any CLI other than Claude Code or Codex needs [a pinned executor](#executor--devlyn-engines).
 
 ### Terminal sessions — `devlyn run`

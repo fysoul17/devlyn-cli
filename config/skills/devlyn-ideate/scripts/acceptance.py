@@ -1025,13 +1025,16 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in result["ignored_reviews"]], [stale])
 
     def test_review_records_and_findings_ignore_other_keys(self):
-        """E2. Prediction: a review record with an extra top-level key and an extra key in a finding counts, and an open
-        binding finding carrying an extra key still fails acceptance with its id named. Before: both records failed as
-        "malformed review record", so the outcome depended on which engine wrote the record."""
+        """E2. Prediction: a review record with an extra top-level key and extra keys in a finding (the optional
+        `invariant` and `cases` of executor.md among them) counts, and an open binding finding carrying an extra key
+        still fails acceptance with its id named. Before: both records failed as "malformed review record", so the
+        outcome depended on which engine wrote the record."""
         self.inputs(review=["R2"])
         source = self.product()
         extra = {"evidence": ["checks pass"]}
-        counted = self.review(source, "extra.json", **extra, findings=[{"id": "F1", "binding": True, "disposition": "resolved", **extra}])
+        finding = {"id": "F1", "binding": True, "disposition": "resolved", **extra, "invariant": "one send per request",
+                   "cases": ["resend after restart"]}
+        counted = self.review(source, "extra.json", **extra, findings=[finding])
         result = self.submit(source, reviews=[counted])
         self.assertEqual((result["verdict"], [review["path"] for review in result["reviews"]]), ("ACCEPTED", [counted]))
         blocking = self.review(source, "open.json", findings=[{"id": "F2", "binding": True, "disposition": "open", **extra}])

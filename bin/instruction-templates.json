@@ -120,6 +120,19 @@
         "length": 5203,
         "sha256": "774f2a28ca83b0d6fa41a69733995f5921020e4fa37ac528d85a045a8e701b37"
       }
+    },
+    {
+      "versions": [
+        "4.3.37",
+        "4.3.38"
+      ],
+      "length": 5538,
+      "sha256": "73a8ee805636c2e6a4655dc150afa57a775c843bec7f607559e1e27135a08d15",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 5343,
+        "sha256": "5a024de6b97ad7cc304ed8e561bb8fb23486a3833aa4991ee066f6116086daf9"
+      }
     }
   ],
   "CLAUDE.md": [
@@ -242,6 +255,19 @@
       "body": {
         "length": 5203,
         "sha256": "774f2a28ca83b0d6fa41a69733995f5921020e4fa37ac528d85a045a8e701b37"
+      }
+    },
+    {
+      "versions": [
+        "4.3.37",
+        "4.3.38"
+      ],
+      "length": 5538,
+      "sha256": "73a8ee805636c2e6a4655dc150afa57a775c843bec7f607559e1e27135a08d15",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 5343,
+        "sha256": "5a024de6b97ad7cc304ed8e561bb8fb23486a3833aa4991ee066f6116086daf9"
       }
     }
   ],
