@@ -152,10 +152,11 @@ inputs when needed; cleanup is not an instruction to restart parked work.
 
 ## Accept a scoped commit
 
-In the allocated worktree, stage and commit only the task's changes: that commit
-is the candidate. Run its decisive checks on it, then review that commit
-([review-loop.md](review-loop.md)). A repair is a new commit: run the checks on it again, and
-review it when review-loop.md calls for another pass. The helper never stages product files. Write a
+In the allocated worktree, stage and commit only the task's changes: that one
+commit on its base is the candidate. Run its decisive checks on it, then review it
+([review-loop.md](review-loop.md)). A repair amends it, so delivery never pushes what a review
+turned down: run the checks again, and review it when review-loop.md calls for another pass.
+The helper never stages product files. Write a
 root acceptance file in the task worktree (`.devlyn/acceptance.json`):
 
 ```json
