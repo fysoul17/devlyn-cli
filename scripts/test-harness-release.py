@@ -592,10 +592,12 @@ assert.deepEqual(fs.readdirSync(path.join(store, 'devlyn-cli')), []);
             self.assertEqual((data['ownership'], data['committed']), (expected, False))
 
     def test_previous_managed_instructions_are_outdated_and_cleanup_preserves_owner_bytes(self):
-        # Prediction: intact blocks from 4.2.0-4.3.20, 4.3.21 and 4.3.36 are outdated. Cleanup removes only their managed bytes.
+        # Prediction: intact blocks from 4.2.0-4.3.20, 4.3.21, 4.3.36 and 4.3.37-4.3.38 are outdated. Cleanup removes only
+        # their managed bytes.
         for commit, digest in (('c903a9c8', '4823ba898cdf99ce24366a3d1983af63cdb14d2e1b95b5bdafea49097f457ff5'),
                                ('f8597c46', '7d559f330bb426022b8166e0a0cbb77d25ca8d204d3ca6c1f4fbcb18c3963626'),
-                               ('6d4831fb', '5e6fdd9e66242296b9a1e069a37798a19277adad4a788c08b6b94941973f33be')):
+                               ('6d4831fb', '5e6fdd9e66242296b9a1e069a37798a19277adad4a788c08b6b94941973f33be'),
+                               ('66e3a2ae', '73a8ee805636c2e6a4655dc150afa57a775c843bec7f607559e1e27135a08d15')):
             with self.subTest(commit=commit):
                 self.assert_previous_block_upgrades(self.case / commit, commit, digest)
 
@@ -617,19 +619,22 @@ assert.deepEqual(fs.readdirSync(path.join(store, 'devlyn-cli')), []);
         for name in ('AGENTS.md', 'CLAUDE.md'):
             self.assertEqual((repo / name).read_bytes(), prefix + suffix)
 
-    def test_bare_4_3_36_instructions_are_outdated_and_removed(self):
-        repo = self.init_repo(self.case / 'repo')
+    def test_bare_earlier_instructions_are_outdated_and_removed(self):
         manifest = json.loads((self.package / 'bin/instruction-templates.json').read_bytes())
-        for name in ('AGENTS.md', 'CLAUDE.md'):
-            template = run(['git', 'show', f'v4.3.36:{name}'], cwd=ROOT, env=os.environ).stdout
-            (repo / name).write_bytes(template)
-            record, = (entry for entry in manifest[name] if '4.3.36' in entry['versions'])
-            # Cleanup stops at EOF even for an oversized length. Check the stored UTF-16 length too.
-            self.assertEqual(record['length'], len(template.decode('utf-8').encode('utf-16-le')) // 2, name)
-            self.assertEqual(record['sha256'], hashlib.sha256(template).hexdigest(), name)
-        self.assertEqual(self.cleanup_outdated_instructions(repo), [])
-        for name in ('AGENTS.md', 'CLAUDE.md'):
-            self.assertFalse((repo / name).exists(), name)
+        for version in ('4.3.36', '4.3.38'):
+            with self.subTest(version=version):
+                (self.case / version).mkdir()
+                repo = self.init_repo(self.case / version / 'repo')
+                for name in ('AGENTS.md', 'CLAUDE.md'):
+                    template = run(['git', 'show', f'v{version}:{name}'], cwd=ROOT, env=os.environ).stdout
+                    (repo / name).write_bytes(template)
+                    record, = (entry for entry in manifest[name] if version in entry['versions'])
+                    # Cleanup stops at EOF even for an oversized length. Check the stored UTF-16 length too.
+                    self.assertEqual(record['length'], len(template.decode('utf-8').encode('utf-16-le')) // 2, name)
+                    self.assertEqual(record['sha256'], hashlib.sha256(template).hexdigest(), name)
+                self.assertEqual(self.cleanup_outdated_instructions(repo), [])
+                for name in ('AGENTS.md', 'CLAUDE.md'):
+                    self.assertFalse((repo / name).exists(), name)
 
     def cleanup_outdated_instructions(self, repo):
         home = repo.parent / 'home'

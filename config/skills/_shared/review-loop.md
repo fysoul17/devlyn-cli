@@ -1,0 +1,72 @@
+# Review loop
+
+Principle 4's forms: fill them into the prompts, all a started run sees. Run the checks on the candidate, one commit on its base, then review it; uncommitted work stays frozen through both. A repair amends the task's own commit, never its base (a drained task's `inputs_sha`), or, without one, is the first; nothing a review turned down is pushed.
+
+## Builder brief
+
+Request and acceptance, then the contract, written before code:
+
+| Invariant, in one sentence | The one place it holds | Consumers and entry points, found by search | Check that proves it |
+|---|---|---|---|
+
+Stateful behavior adds a closed table: a row per state, a column per event (start, stop, restart, duplicate, out of order, failure), each cell the next state or "refused".
+
+The builder adds consumers it finds, then builds, type-checks, lints and tests the touched packages.
+
+## Review prompt
+
+Write the whole change to a file in your temporary folder, never in the checkout (`git diff --binary <base> <head>`; uncommitted: against `HEAD`, with new files). A reviewer that cannot read it there gets it in the prompt. Hand each reviewer this, never the conversation or the author's reasoning:
+
+```text
+Review the change <base commit>..<head commit> in <checkout>. Run only commands that read; edit, build and test nothing. <diff file> holds the whole change, deleted lines included.
+Request and acceptance: <...>
+Contract: <the builder brief's table>
+Checks that ran on <head commit>: <commands and results>
+Families and rejections so far (later passes): <the handoff>
+
+Report each CRITICAL or HIGH finding as one violated invariant:
+- family: one above, or new with a short id
+- invariant: one sentence
+- cases: every failing input or state you find, with its wrong result
+- where it must hold: the one place that makes every case impossible
+- severity by its worst case: CRITICAL for a security hole; HIGH for wrong behavior or results, or lost or corrupted data. A finding without a concrete case is MEDIUM or lower.
+On a later pass, for each family: which case is missing, and which other invariant does its repair endanger? Read the enforcing place and its callers, not only the diff. Settle each rejection: accept its reason, or name the case it gets wrong.
+Propose no patches. End with CLEAN, or the number of CRITICAL and HIGH findings.
+```
+
+A repair needs the checks again, and another pass only when it answers a CRITICAL or HIGH or a drained task's contract wants its final commit reviewed ([executor.md](../devlyn-ideate/references/executor.md)). A new requirement is a new change with its own review.
+
+## Repair brief
+
+Consolidate the findings by invariant. A recorded family that fails again counts for itself, whoever broke it; a new defect goes to the family whose repair caused it. A family's rung is the number of passes it has failed:
+
+| Rung | Repair |
+|---|---|
+| 1 | the steps below |
+| 2 | replace the mechanism with a closed one, keeping the promised behavior; delete the earlier repair |
+| 3 | one fresh builder rebuilds the slice from the handoff, not the failed code |
+| 4 and up | park the slice |
+
+1. Reproduce the reported case in a failing test.
+2. Add the invariant's other entry points, states and inputs, from a search and the state table.
+3. Enforce the invariant at its one place; delete per-surface copies and what produces the cases.
+4. Prove it with one table test over every case and the valid case that must still pass; delete the tests it replaces.
+
+The executor climbs rungs 1 to 3 itself: rung 3's builder is a new subagent or run, and checks, review and delivery stay its own. A finding whose place the task may not change (check-only, out of scope) parks at once.
+
+**Handoff**: the record; each family's invariant, cases, rung, enforcing place and mechanisms tried; each rejection's reason; the exact reviewers used. Rungs carry over.
+
+**Parking**: the user's session says so in one line and delivers the rest. Once nothing else can run, it retries each slice parked in it once, in turn, as direct work: same requirements, checks and delivery, minus the limits that forbade the finding's place; new worktree, fresh builder, the handoff, an untried mechanism, a task name and branch no queue row has. It starts from the delivery target; for a local-only loop, from the report's `Bring into` target, else the branch the loop was added on. A local-only loop's retry stays on its own branch: if it passes, the report's command targets it, also when the loop had none; if it fails, the loop's command stands. Blocked tasks go along when that base holds their other prerequisites; report the others, and a failed retry as parked, with its handoff. Only the user can ask for another, or for a slice an earlier session parked.
+
+## Record
+
+One line per pass:
+
+```text
+Review 1: 2 HIGH (send-dedupe, rung 1; path-case, rejected); fixed
+  path-case: no supported store ignores case
+Review 2: 1 HIGH (send-dedupe, rung 2); fixed
+Review 3: clean
+```
+
+Whoever opens or sees the pull request puts it in the body; for local work, the final report has it. Never commit it. The outcome is `fixed` or `parked`; rejection reasons go below.

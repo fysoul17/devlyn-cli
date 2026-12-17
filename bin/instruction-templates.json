@@ -120,6 +120,19 @@
         "length": 5203,
         "sha256": "774f2a28ca83b0d6fa41a69733995f5921020e4fa37ac528d85a045a8e701b37"
       }
+    },
+    {
+      "versions": [
+        "4.3.37",
+        "4.3.38"
+      ],
+      "length": 5538,
+      "sha256": "73a8ee805636c2e6a4655dc150afa57a775c843bec7f607559e1e27135a08d15",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 5343,
+        "sha256": "5a024de6b97ad7cc304ed8e561bb8fb23486a3833aa4991ee066f6116086daf9"
+      }
     }
   ],
   "CLAUDE.md": [
@@ -243,6 +256,19 @@
         "length": 5203,
         "sha256": "774f2a28ca83b0d6fa41a69733995f5921020e4fa37ac528d85a045a8e701b37"
       }
+    },
+    {
+      "versions": [
+        "4.3.37",
+        "4.3.38"
+      ],
+      "length": 5538,
+      "sha256": "73a8ee805636c2e6a4655dc150afa57a775c843bec7f607559e1e27135a08d15",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 5343,
+        "sha256": "5a024de6b97ad7cc304ed8e561bb8fb23486a3833aa4991ee066f6116086daf9"
+      }
     }
   ],
   "paragraphs": {
@@ -331,6 +357,7 @@
       "39c3033487667dc0020f9cb6c106afb000177294560be80d67b5020475aec3f6",
       "3c38ab8745dde6391d4dda47d74fe5f8cef410c28325d43dc0dd22e8cf4ab4a7",
       "3d5ebe5059b580afbf55f16003024a2b78214c7fe02240d22a13871c3c9c5d6f",
+      "3e0e2be660c4d90fc788dcf738ec48492e342e8573212f3cd62c5a05a20398b7",
       "3e87f3023f1ee4810c769a27f63244a4c4825fa3c78417abd8a1a4bfb6350134",
       "3efd55e3caac3e3488b81921446bc9ca4ec92ac766abbcfefafeb183b21464a1",
       "3f05e197006cf9715612c67cb8709690e053262e9a0702723e69798ad29a2c08",
@@ -416,6 +443,7 @@
       "6f9b366d18f73b72e6d66bc942a84126c60bed911faf834522c92fde7d12ad4c",
       "7076c6738e6d3e2739680f57c9ab3c7522ec0b9ace00b663619bcd7370ce570a",
       "722cc953822fe6a46b182f787999d166920a6b3ad4bd71b57ea2bdc79590071a",
+      "744ac08f9ad7a4949fe3ef9f5de5bfd9bb4d55d2e9454e72dcd3c609ce6bc357",
       "7457d0f899bffbe34526b04f89673a3f84a9aaaa8c12f90d69e3cc261cd4cecf",
       "74d1a65b0689c3a4fb81c950c56f8b753a240f43ca336389aadc90c02fae13b9",
       "7608b1cabef6a327cd841f8c994301a12aa29e04a00fcd02d641a3ed6d619db7",
@@ -478,6 +506,7 @@
       "ab7f6d08d95cf1c22b7ec6e2e113158b7f767b73d8dde04fd1c3b33788922c93",
       "ac432d9179f245fec0beaf4010355613dcd6d476d8c9268c9cd430c98e73ff35",
       "adcb46726c532fef32c4e420d305c2de9bd43b668fa5d0e7f00a570a6a426500",
+      "ae60fb69a0578906e9d6504385c0f984b5ab1f556ba5601b5cf6e6b5bde10106",
       "af35a3eee2e642bb1d32390efdcceb3de4558287e8b26d7c40df0e521cd00a3c",
       "af3a498714fecb29ebdc1e43e5cc0425efaf1c290130e6913cabd75fe4c9cc67",
       "af77f01317665c50815eb3cfefe481519efcc9c8b81bac06fc110abf723c7868",
@@ -521,6 +550,7 @@
       "cb72ba4857899e510a64d8365529e46593e8c69b829d0b5b90e611dd9f1fbdc0",
       "cc8bf51efb9ef8e5fa4134743f2d25434f4fd51595128edcfd2331dbf29d7dd5",
       "ccacf091bab4102d7156631c6227120a661bb4ec0df514e14a59db44b7bd5dfd",
+      "cdb48f234538fb59e1e3ff673e73014bf56aa80a19a3e1c41c4ad5da50463949",
       "ce1b0d9d0621fd057e684dc18b43156d30f589c72ed20189ea1232ea4f7ce6c6",
       "ce8c1ea5c851fed75b898759fcf8359bd95ec04b30e547ed06bdf4101a2dddd8",
       "cebacda3b11db7aa161d96b12edd6f3f790ee2850404cd42ecdf2912ed53de08",
@@ -747,6 +777,7 @@
       "3def30362c96b6238021ab82e6f2ebd2974005ca94a84008f43528aaa7eb435f",
       "3df546e4e3c72bdd8772fd6d2d40f9539517e7b7dfd9f8f3cb53a5a27a9e001d",
       "3df8509412590c7b95e0488f45627a6a1c2b8581462064b4d1e7ac8987eed7cb",
+      "3e0e2be660c4d90fc788dcf738ec48492e342e8573212f3cd62c5a05a20398b7",
       "3ed5bcfca2cccfb1da4c181b27f9f44b6e53bd9c47c3b12990dd2e0c0ea51c32",
       "3ee9206330fd3a17b04c5a5d136b92c2abf4792831c3c706bca463db3668fbcc",
       "3ef2dde760ee9b50380364f83f368268a7c7a91cbdda6e0f629ebb09258cffaf",
@@ -873,6 +904,7 @@
       "72c9862cb638431dadce3a7ea004ebe76fa6e8d9e94f40178a8ad7a8d479fd0a",
       "730165a8d5893eec0b5056de6c79e50bd35a98321b78fcb946273c075d06140b",
       "74099aa171aa5bd6c61bb213f1c3b6735beb4abcabc197e75744e5c2d88817a8",
+      "744ac08f9ad7a4949fe3ef9f5de5bfd9bb4d55d2e9454e72dcd3c609ce6bc357",
       "7457d0f899bffbe34526b04f89673a3f84a9aaaa8c12f90d69e3cc261cd4cecf",
       "746f71b4a75713b055c6691179b364dc0da582e226e97f40ae409d9f73ee0311",
       "75b022c464eacbb24bf6e5b225e8e6fb1f313869603c1695a95cc995ee2699e0",
@@ -990,6 +1022,7 @@
       "adec7b13fb5826d5b52c169cf2899bb0026199d15d62d1a9bd52aa4b9a55ee97",
       "ae0aa63abfe2cec89d5fbdacf943f2ff334630be4f53a4f1bb55a9be5ec2c3e9",
       "ae165ed9dd87a9a0cc44e6aedecda36e7baf30f906387b6b61498b15024e6ebd",
+      "ae60fb69a0578906e9d6504385c0f984b5ab1f556ba5601b5cf6e6b5bde10106",
       "aee00431c6f1093dabf9f28ac906e6769e6a637bd7029b260e20c44120470ca5",
       "af009f3b01fe6d41be46d0992a74c1a3d0681264b72a1a344cb14e787c770a65",
       "af35a3eee2e642bb1d32390efdcceb3de4558287e8b26d7c40df0e521cd00a3c",
@@ -1054,6 +1087,7 @@
       "cc599e94c292bb0af54e41cf1b0914e204a106c048076409ae2e7f673304c74c",
       "cd45bbfee3edf548b5195ee97eefbd935a1ad335a76548847ba833c33635af58",
       "cda09bb4b83d0c790984160418aeaa023ec608a7c951acf6945e5d135f975b32",
+      "cdb48f234538fb59e1e3ff673e73014bf56aa80a19a3e1c41c4ad5da50463949",
       "cdf6c7e8374e1f032a15c7d976b2354b1e87b7b174f09c0fcbedfe3c9d64907b",
       "ce351bfa301b000f0786cac24959108a3db6cdf1cad3733cb07b394c62d35227",
       "ce3cceeb74119953afde95da84dbe1bd6e3da3dbde5f85dd123a0fe8afec5d36",

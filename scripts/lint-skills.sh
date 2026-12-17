@@ -390,8 +390,8 @@ done
 
 section "Check 6f: ideate validates loop packages and keeps its normative policies"
 if ! grep -Fq 'scripts/queue.py" check' config/skills/devlyn-ideate/SKILL.md \
-  || ! grep -Fq 'Ask only when the unresolved answer changes authorized behavior, scope, data semantics, acceptance or delivery.' config/skills/devlyn-ideate/SKILL.md \
-  || ! grep -Fq 'Material ambiguity means competing readings with materially different intended outcomes, unresolved persistent data or state semantics, or public surface beyond the request; stop affected work as needs-review with a concrete question' config/skills/devlyn-ideate/SKILL.md \
+  || ! grep -Fq 'Ask only when two requirements cannot both hold or authority is missing.' config/skills/devlyn-ideate/SKILL.md \
+  || ! grep -Fq 'Unless the request or the project delivery policy grants it, authority is missing for an irreversible effect on persistent data, a public surface beyond the request, access, spending and publication. Stop affected work as needs-review with a concrete question only for that, or when two requirements cannot both hold.' config/skills/devlyn-ideate/SKILL.md \
   || ! grep -Fq 'add one compound check that exercises the interaction end to end' config/skills/devlyn-ideate/references/elicitation.md; then
   bad "ideate must validate packages with queue.py check, keep its question and autonomous policies, and require compound checks for interacting requirements"
 else

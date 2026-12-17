@@ -78,11 +78,11 @@ A removed flag stops with its instruction and selects no other behavior.
 
 ## Question policy
 
-> Inspect available project facts before asking. Ask only when the unresolved answer changes authorized behavior, scope, data semantics, acceptance or delivery. State the recommended answer and its consequence. Ask the smallest useful question. Stop eliciting when the contract is executable and verifiable; no turn target or mandatory confirmation applies. Existing authorization remains effective.
+> Inspect available project facts before asking. Ask only when two requirements cannot both hold or authority is missing. State the recommended answer and its consequence. Ask the smallest useful question. Stop eliciting when the contract is executable and verifiable; no turn target or mandatory confirmation applies. Existing authorization remains effective.
 
 ## Autonomous policy
 
-> For ordinary details the intent leaves open within authorized scope, follow established project conventions, otherwise the narrowest literal or conventional reading consistent with the request; these defaults may be user-visible but must be low-consequence and reversible. Record each choice and reason once. Material ambiguity means competing readings with materially different intended outcomes, unresolved persistent data or state semantics, or public surface beyond the request; stop affected work as needs-review with a concrete question. Independent authorized work may continue. Never omit requested work or weaken acceptance to obtain completion.
+> For what the intent leaves open, follow established project conventions, otherwise the narrowest literal or conventional reading consistent with the request, and prefer a reversible choice; record each choice and its reason once. Unless the request or the project delivery policy grants it, authority is missing for an irreversible effect on persistent data, a public surface beyond the request, access, spending and publication. Stop affected work as needs-review with a concrete question only for that, or when two requirements cannot both hold. Independent authorized work continues. Never omit requested work or weaken acceptance to obtain completion.
 
 ## plan
 
@@ -126,8 +126,9 @@ python3 "$DEVLYN_SKILL_DIR/scripts/queue.py" drain --repo . [--local-only] -- <e
 
 A drain can run for hours. Do not end the turn until it exits: run it in the foreground with the longest allowed timeout, or in the background and await its completion notice, because reporting the drain's result requires observing its exit.
 
-- `WAITING` on legacy rows: plan and materialize each under the autonomous policy, then drain again; a row whose planning stops on material ambiguity stays pending and its question is reported.
+- `WAITING` on legacy rows: plan and materialize each under the autonomous policy, then drain again; a row whose planning stops on a question stays pending and its question is reported.
 - Other `WAITING`: report each task’s reason and recovery command. Task-local failures leave dependents and barrier-held siblings waiting while independent work continues; the next drain retries eligible work once. An interrupted executor is observed once per drain and cannot be adopted or respawned until it stops. `BLOCKED` means authoritative queue reconstruction or preflight failed, including a held drain lock. Never edit receipts, refs or queue rows to get past either result.
 - An interrupted drain is resumed by running `drain` again; accepted work is never replayed, and a failed task is never rerun: plan its work again as a new loop.
+- `failed: parked:` on a task this drain ran: tell the user in one line and retry it as **Parking** in `_shared/review-loop.md` says, with the `handoff` of the `submission.json` beside its receipt. Queue rows stay as the queue wrote them.
 
-Report each task's product result, delivery status, PR URL, resume command, assumptions and unresolved questions, plus whole-loop acceptance, the package's `## Decisions and assumptions`, the drain report paths and its exact `Bring into` command; leave running it to the user. Report every `cleanup` diagnostic, including unavailable reports and retained parents, and all `warnings`; completed products keep their verdict. A package copy left in the checkout can prevent the `Bring into` command until it is removed.
+Report each task's product result, delivery status, PR URL, resume command, assumptions and unresolved questions, plus whole-loop acceptance, the package's `## Decisions and assumptions`, the drain report paths and its exact `Bring into` command, or a passed retry's; leave running it to the user. Report every `cleanup` diagnostic, including unavailable reports and retained parents, and all `warnings`; completed products keep their verdict. A package copy left in the checkout can prevent the `Bring into` command until it is removed.

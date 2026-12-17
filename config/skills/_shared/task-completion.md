@@ -5,6 +5,7 @@ change product verdicts or worker isolation. Direct work edits the current
 checkout, then delivers each completed, verified request with attributable
 changes. Finish the whole request, including steering received before acceptance;
 internal subtasks, messages and conversation end are not delivery boundaries.
+A slice parked under [review-loop.md](review-loop.md) stays out; the independent rest is delivered.
 Honor explicit batching or delivery holds; otherwise deliver completed requests
 without waiting for later requests.
 
@@ -31,9 +32,9 @@ at the start are the user's work in progress: preserve them, and continue unless
 their ownership or the task's dependence on them is unclear. Re-read a file
 before overwriting it, and check `git status` and the diff at verification and
 commit points. On changes you cannot explain, stop writing to the shared
-checkout and ask whether to continue there or isolate. With no one to ask, move
-only your own edits, and only when the task's context can be rebuilt in the
-worktree; otherwise leave the checkout as it is and report the task blocked.
+checkout, leave them as they are and isolate, moving only your own edits. When
+the task's context cannot be rebuilt in a worktree, continuing is not yours to
+decide: ask, or with no one to ask leave the checkout and report the task blocked.
 Isolation changes the work location, not delivery scope. Allocate for the
 resolved delivery policy and reuse that worktree when suitable. A local receipt remains local; later
 publication requires a fresh publication allocation, candidate and acceptance.
@@ -47,7 +48,7 @@ BLOCKED:skill-source-unresolved; a missing task-complete.py is
 BLOCKED:shared-dir-unresolved. Never select another installation.
 
 For direct delivery, run the bound task-complete.py after completing the request's
-edits and checks, before committing the delivery candidate. Allocate before
+edits, before committing the delivery candidate. Allocate before
 editing when concurrency requires isolation; if isolation is unavailable, do
 not write to the shared checkout.
 
@@ -104,7 +105,7 @@ belongs to this task and its prerequisites exist in the candidate baseline. Othe
 delta; if attribution or independence from unshipped work is unclear, preserve
 the checkout and report delivery blocked.
 
-Review the resulting candidate diff and verify that candidate. Reuse prior
+Reuse prior
 check evidence only when the checked source and relevant execution inputs are
 unchanged; changed bases, conflict resolutions or other relevant differences
 require the affected checks again.
@@ -151,9 +152,13 @@ inputs when needed; cleanup is not an instruction to restart parked work.
 
 ## Accept a scoped commit
 
-In the allocated worktree, finish the candidate's decisive checks and diff
-review, then stage and commit only accepted task changes. The helper never
-stages product files. Write a
+In the allocated worktree, stage and commit only the task's changes: that one
+commit on its base is the candidate. Run its decisive checks on it, then review it
+([review-loop.md](review-loop.md)). A repair amends the task's own commit, never its base (a
+drained task's `inputs_sha`); where there is no commit of its own yet, the repair is the first.
+So delivery never pushes what a review turned down. Run the checks on the repair again, and
+review it when review-loop.md calls for another pass.
+The helper never stages product files. Write a
 root acceptance file in the task worktree (`.devlyn/acceptance.json`):
 
 ```json
