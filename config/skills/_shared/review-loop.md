@@ -1,6 +1,6 @@
 # Review loop
 
-Principle 4's forms: fill them into the prompts, all a started run sees. The candidate is one commit on its base: run the checks on it, then review it. A repair amends it, so nothing a review turned down is pushed. Uncommitted work stays frozen from the checks through the review.
+Principle 4's forms: fill them into the prompts, all a started run sees. Run the checks on the candidate, one commit on its base, then review it; uncommitted work stays frozen through both. A repair amends the task's own commit, never its base (a drained task's `inputs_sha`), or, without one, is the first; nothing a review turned down is pushed.
 
 ## Builder brief
 
@@ -69,4 +69,4 @@ Review 2: 1 HIGH (send-dedupe, rung 2); fixed
 Review 3: clean
 ```
 
-Whoever opens or sees the pull request puts it in the body; for work that stays local, the final report has it. Never commit it. The outcome is `fixed` or `parked`; rejection reasons go below.
+Whoever opens or sees the pull request puts it in the body; for local work, the final report has it. Never commit it. The outcome is `fixed` or `parked`; rejection reasons go below.
