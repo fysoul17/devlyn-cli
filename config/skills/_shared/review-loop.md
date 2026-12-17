@@ -55,7 +55,7 @@ One brief per invariant family; findings that share an invariant are one repair.
 
 ## Ledger
 
-One JSON line per CRITICAL or HIGH finding, and one per review pass with none, kept in the change's Git common directory under `devlyn-ledger/`. A change keeps one name for its whole life (its first branch, or a drained task's identity): a rebuild and a retry write to the same ledger. Write only through the helper, which stamps the time and the rung and refuses a disposition the rung does not allow:
+One JSON line per CRITICAL or HIGH finding, and one per review pass with none, kept in the change's Git common directory under `devlyn-ledger/`. A change keeps one name for its whole life (its first branch, or a drained task's identity): a rebuild and a retry write to the same ledger. Write only through the helper, which stamps the time and the rung and refuses a disposition the rung does not allow (`DEVLYN_SHARED_DIR` is the caller's; opened directly, it is the folder that holds this file):
 
 ```sh
 python3 "$DEVLYN_SHARED_DIR/ledger.py" rung --change <change> --family <id> --round <n>

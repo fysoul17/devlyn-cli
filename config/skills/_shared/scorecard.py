@@ -37,11 +37,15 @@ MERGE = re.compile(r"^Merge pull request #(\d+) ")
 
 
 def git(repo, *args):
-    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
-                            errors="replace")
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
     if result.returncode != 0:
-        raise ValueError(f"git {' '.join(args[:2])}: {result.stderr.strip()}")
-    return result.stdout
+        raise ValueError(f"git {' '.join(args[:2])}: {result.stderr.decode('utf-8', 'replace').strip()}")
+    return result.stdout.decode("utf-8", "replace")
+
+
+def records(output, end="\n"):
+    """Git ends every record, so only its own ending splits them: a subject or a path may hold any other separator."""
+    return output.split(end)[:-1]
 
 
 def default_rev(repo):
@@ -53,7 +57,7 @@ def default_rev(repo):
 def numstat(repo, base, head):
     """(all files, code files, code lines) of the change from base to head."""
     files = code = lines = 0
-    for row in git(repo, "diff", "--numstat", "--no-renames", base, head).splitlines():
+    for row in records(git(repo, "diff", "--numstat", "-z", "--no-renames", base, head), "\0"):
         added, deleted, path = row.split("\t", 2)
         files += 1
         if not NOT_CODE.search(path):
@@ -65,7 +69,7 @@ def numstat(repo, base, head):
 def branch_commits(repo, base, head):
     """[(author time, subject, is merge)] of base..head, oldest first."""
     out = []
-    for row in git(repo, "log", "--reverse", "--format=%P%x00%aI%x00%s", f"{base}..{head}").splitlines():
+    for row in records(git(repo, "log", "--reverse", "--format=%P%x00%aI%x00%s", f"{base}..{head}")):
         parents, authored, subject = row.split("\0", 2)
         out.append((datetime.datetime.fromisoformat(authored), subject, len(parents.split()) > 1))
     return out
@@ -104,7 +108,7 @@ def spread(values, digits=1):
 
 def changes(repo, rev, start, end, pr_commits=gh_commits):
     merged, direct = [], 0
-    for row in git(repo, "log", "--first-parent", "--format=%H%x00%P%x00%cI%x00%s", rev).splitlines():
+    for row in records(git(repo, "log", "--first-parent", "--format=%H%x00%P%x00%cI%x00%s", rev)):
         sha, parents, committed, subject = row.split("\0", 3)
         when = datetime.datetime.fromisoformat(committed)
         if not start <= when < end:
@@ -142,7 +146,7 @@ def ledger_summary(repo, start, end):
         except ledger["LedgerError"] as exc:
             unreadable.append({"change": ledger["change_name"](path), "reason": str(exc)})
             continue
-        latest = max((datetime.datetime.fromisoformat(line["at"].replace("Z", "+00:00")) for line in lines), default=None)
+        latest = max((ledger["written_at"](line) for line in lines), default=None)
         if latest and start <= latest < end:
             counted.append(lines)
     first = [lines for lines in counted if any(line["round"] == 1 for line in lines)]
@@ -226,8 +230,8 @@ class ScorecardTests(unittest.TestCase):
         self.temp.cleanup()
 
     def git(self, *args, cwd=True, date=None):
-        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.environ["PATH"]}
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
         if date:
             env |= {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
         prefix = ["git", "-C", str(self.repo)] if cwd else ["git"]
@@ -247,7 +251,7 @@ class ScorecardTests(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", "-m", subject, branch, date=date)
 
     def test_merges_squashes_and_direct_commits_in_the_window(self):
-        """Prediction: two merges and one squash in Dec 1-2 KST count (1.5 a day); a merge on Nov 30 and one on Dec 3
+        """Prediction: two merges and two squashes in Dec 1-2 KST count (2 a day); a merge on Nov 30 and one on Dec 3
         do not. Hours run from the earliest author date to the merge, code leaves out lockfiles, JSON and Markdown,
         fix commits after the first are counted, and a squash whose commits gh cannot give is unknown, not zero."""
         self.merge("old", "Merge pull request #1 from o/old", "2026-11-30T23:59:00+09:00",
@@ -284,9 +288,21 @@ class ScorecardTests(unittest.TestCase):
         self.assertEqual(card["fix_commits_after_first"], {"mean": 1.33, "merges_with_3_or_more": 1, "unknown": 1})
         self.assertIsNone(card["ledger"])
 
+    def test_any_subject_and_any_file_name_is_one_record(self):
+        """Prediction: subjects holding other line separators still read as one commit each, and a Markdown or JSON
+        file whose name Git would quote (Korean, a quote mark) is still left out of code."""
+        self.merge("odd", "Merge pull request #4 from o/odd\u2028x", "2026-12-01T05:00:00+09:00",
+                   [("feat: a\u0085b", "2026-12-01T00:00:00+09:00", {"메모.md": "1\n", "설정.json": "{}\n"}),
+                    ("fix: c\u2028d", "2026-12-01T01:00:00+09:00", {"코드.py": "1\n2\n"})])
+        card = scorecard(self.repo, datetime.date(2026, 12, 1), datetime.date(2026, 12, 1), "main", self.TZ)
+        self.assertEqual((card["merged"], card["first_commit_to_merge_hours"]["median"]), (1, 5.0))
+        self.assertEqual([card[key]["median"] for key in ("all_files_per_merge", "code_files_per_merge",
+                                                          "code_lines_per_merge")], [3, 1, 2])
+        self.assertEqual(card["fix_commits_after_first"], {"mean": 1, "merges_with_3_or_more": 0, "unknown": 0})
+
     def test_ledger_metrics_cover_changes_last_written_in_the_window(self):
-        """Prediction: of three ledgers written in the window, one clean first review of two reviewed, one family
-        reopened of three (the rejected round does not reopen its family), rungs reached 0, 1 and 2; a ledger last
+        """Prediction: of three ledgers written in the window, one clean first review of three, one family reopened
+        of three (the rejected round does not reopen its family), rungs reached 0, 1 and 2; a ledger last
         written before the window is left out and a damaged one is named, not counted."""
         ledger = runpy.run_path(str(SHARED / "ledger.py"))
         directory = ledger["ledger_dir"](self.repo)

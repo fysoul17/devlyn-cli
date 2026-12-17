@@ -30,6 +30,7 @@ from urllib.parse import quote, unquote
 sys.dont_write_bytecode = True
 SHARED = Path(__file__).resolve().parent
 DIRECTORY = "devlyn-ledger"
+WRITTEN_AT = "%Y-%m-%dT%H:%M:%SZ"
 FAMILY = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 SEVERITIES = ("CRITICAL", "HIGH")
 # What a finding is about: another surface, entry point, layer or stored data that must agree; ordering, concurrency,
@@ -89,14 +90,21 @@ def text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+def written_at(line):
+    return datetime.datetime.strptime(line["at"], WRITTEN_AT).replace(tzinfo=datetime.timezone.utc)
+
+
 def check_line(line, stored=False):
     """A clean pass `{round, clean: true}`, or a finding. The helper stamps `at`, and a finding's `rung`, when it
     stores the line, so a caller passes neither."""
     if not isinstance(line, dict) or not isinstance(line.get("round"), int) or isinstance(line["round"], bool) \
             or line["round"] < 1:
         raise LedgerError("a line needs a round, a whole number from 1")
-    if stored and not text(line.get("at")):
-        raise LedgerError("a stored line carries the time it was written")
+    if stored:
+        try:
+            written_at(line)
+        except (KeyError, TypeError, ValueError):
+            raise LedgerError("a stored line carries the UTC time it was written") from None
     if "clean" in line:
         if set(line) != {"round", "clean"} | ({"at"} if stored else set()) or line["clean"] is not True:
             raise LedgerError('a clean pass is {"round": <n>, "clean": true}')
@@ -130,11 +138,16 @@ def check_line(line, stored=False):
 def read(path):
     """Every line of a ledger, each checked; a ledger that does not exist yet is empty."""
     try:
-        raw = Path(path).read_text(encoding="utf-8")
+        # A line ends at "\n" only: JSON text may hold every other line separator as it is.
+        *rows, rest = Path(path).read_bytes().decode("utf-8").split("\n")
     except FileNotFoundError:
         return []
+    except UnicodeDecodeError as exc:
+        raise LedgerError(f"{path}: {exc}") from exc
+    if rest:
+        raise LedgerError(f"{path} line {len(rows) + 1}: cut off before its newline")
     lines = []
-    for number, row in enumerate(raw.splitlines(), 1):
+    for number, row in enumerate(rows, 1):
         try:
             line = check_line(loads(row), stored=True)
         except (LedgerError, ValueError) as exc:
@@ -168,7 +181,7 @@ def add(repo, change, line):
         if line["disposition"] not in DISPOSITIONS[line["rung"]]:
             raise LedgerError(f"family {line['family']} is at rung {line['rung']} ({ACTIONS[line['rung']]}); "
                               f"its disposition is {' or '.join(DISPOSITIONS[line['rung']])}")
-    line["at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line["at"] = datetime.datetime.now(datetime.timezone.utc).strftime(WRITTEN_AT)
     path.parent.mkdir(exist_ok=True)
     data = (json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
@@ -268,6 +281,21 @@ class LedgerTests(unittest.TestCase):
             with self.subTest(line=line), self.assertRaises(LedgerError):
                 add(self.repo, "c", line)
         self.assertFalse(ledger_dir(self.repo).exists())
+
+    def test_a_line_ends_at_its_newline_only_and_any_other_damage_is_named(self):
+        """Prediction: text holding other line separators reads back whole; a line cut off before its newline, a time
+        in another form and bytes that are not UTF-8 are each refused as a LedgerError that names the ledger."""
+        cases = ["paste a\u2028b", "a\u0085b", "a\u2029b", "a\r\nb", "이어\x1c쓰기"]
+        stored = add(self.repo, "c", self.finding(1, cases=cases))
+        path = ledger_path(self.repo, "c")
+        self.assertEqual(read(path), [stored])
+        self.assertEqual(add(self.repo, "c", self.finding(2))["rung"], 2)
+        whole = path.read_bytes()
+        for damage in (whole[:-1], whole.replace(stored["at"].encode(), b"yesterday"), whole + b"\xff\n"):
+            with self.subTest(damage=damage[-40:]):
+                path.write_bytes(damage)
+                with self.assertRaisesRegex(LedgerError, "c.jsonl"):
+                    read(path)
 
     def test_ledger_lives_in_the_common_git_dir_and_survives_a_removed_worktree(self):
         subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", "base"], check=True,
