@@ -54,6 +54,10 @@ def default_rev(repo):
     return "origin/HEAD" if probe.returncode == 0 else "HEAD"
 
 
+def moment(seconds):
+    return datetime.datetime.fromtimestamp(int(seconds), datetime.timezone.utc)
+
+
 def numstat(repo, base, head):
     """(all files, code files, code lines) of the change from base to head."""
     files = code = lines = 0
@@ -69,9 +73,9 @@ def numstat(repo, base, head):
 def branch_commits(repo, base, head):
     """[(author time, subject, is merge)] of base..head, oldest first."""
     out = []
-    for row in records(git(repo, "log", "--reverse", "--format=%P%x00%aI%x00%s", f"{base}..{head}")):
+    for row in records(git(repo, "log", "--reverse", "--format=%P%x00%at%x00%s", f"{base}..{head}")):
         parents, authored, subject = row.split("\0", 2)
-        out.append((datetime.datetime.fromisoformat(authored), subject, len(parents.split()) > 1))
+        out.append((moment(authored), subject, len(parents.split()) > 1))
     return out
 
 
@@ -108,9 +112,9 @@ def spread(values, digits=1):
 
 def changes(repo, rev, start, end, pr_commits=gh_commits):
     merged, direct = [], 0
-    for row in records(git(repo, "log", "--first-parent", "--format=%H%x00%P%x00%cI%x00%s", rev)):
+    for row in records(git(repo, "log", "--first-parent", "--format=%H%x00%P%x00%ct%x00%s", rev)):
         sha, parents, committed, subject = row.split("\0", 3)
-        when = datetime.datetime.fromisoformat(committed)
+        when = moment(committed)
         if not start <= when < end:
             continue
         parents = parents.split()
@@ -290,9 +294,10 @@ class ScorecardTests(unittest.TestCase):
 
     def test_any_subject_and_any_file_name_is_one_record(self):
         """Prediction: subjects holding other line separators still read as one commit each, and a Markdown or JSON
-        file whose name Git would quote (Korean, a quote mark) is still left out of code."""
+        file with a Korean name, which Git quotes, is still left out of code. A UTC commit, whose ISO date Git
+        ends in Z, reads on every Python."""
         self.merge("odd", "Merge pull request #4 from o/odd\u2028x", "2026-12-01T05:00:00+09:00",
-                   [("feat: a\u0085b", "2026-12-01T00:00:00+09:00", {"메모.md": "1\n", "설정.json": "{}\n"}),
+                   [("feat: a\u0085b", "2026-11-30T15:00:00Z", {"메모.md": "1\n", "설정.json": "{}\n"}),
                     ("fix: c\u2028d", "2026-12-01T01:00:00+09:00", {"코드.py": "1\n2\n"})])
         card = scorecard(self.repo, datetime.date(2026, 12, 1), datetime.date(2026, 12, 1), "main", self.TZ)
         self.assertEqual((card["merged"], card["first_commit_to_merge_hours"]["median"]), (1, 5.0))
