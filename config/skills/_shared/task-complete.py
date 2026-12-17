@@ -1063,8 +1063,6 @@ def bind_acceptance(receipt, path, supplied):
     require(ref_sha(receipt, "refs/heads/"+receipt["branch"]) == sha and (failed or git(work, "rev-parse", "HEAD") == sha),
             "unverified source delta or changed task ref")
     paths = [str(acceptance_path.relative_to(work))]
-    record = acceptance.get("record", [])
-    require(isinstance(record, list) and all(isinstance(line, str) for line in record), "acceptance record must be a list of review lines")
     kind = acceptance.get("kind")
     if kind == "direct":
         checks = acceptance.get("checks")
@@ -1102,22 +1100,6 @@ def queue_commit(receipt, work, queue, source):
     commit = queue["commit"]
     require(gref(receipt, "rev-list", "--parents", "-n", "1", commit).split() == [commit, source], "queue commit must be directly atop verified source with one parent")
     require(gref(receipt, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit).strip("\0") == queue["file"], "queue commit must change exactly the declared queue file")
-
-
-def restart(args):
-    """Start an unfinished task over from its current start, in its own worktree. Ignored build output stays, and the
-    branch's reflog keeps the commits it drops."""
-    path = resolve_receipt(Path(args.receipt).absolute())
-    with locked_receipt(path) as receipt:
-        require(not any(receipt.get(key) for key in ("acceptance", "pushed", "pr_number", "status")), "only an unfinished task starts over")
-        work = Path(receipt["worktree"])
-        inspect_workspace({**receipt, "publish_sha": git(work, "rev-parse", "HEAD")}, clean=False)
-        with contextlib.suppress(WritersUnobservable):  # Its executor's exit is recorded, as for any later run.
-            stopped_writers(work)
-        receipt["baseline"] = local_baseline(receipt, args) or exact_commit(receipt, args.start, "--start")
-        git(work, "reset", "-q", "--hard", receipt["baseline"])
-        git(work, "clean", "-ffdq")
-        atomic_json(path, receipt)
 
 
 def accept(args):
@@ -1922,8 +1904,7 @@ def complete(args, *, warnings=None):
             receipt["pushed"] = True
             atomic_json(path, receipt)
             if pr is None:
-                gh(receipt, "pr", "create", "--head", receipt["branch"], "--base", receipt["base"], "--title", receipt["task"],
-                   "--body", "\n".join(["Accepted task commit: " + receipt["publish_sha"], "", *receipt["acceptance"].get("record", [])]).strip())
+                gh(receipt, "pr", "create", "--head", receipt["branch"], "--base", receipt["base"], "--title", receipt["task"], "--body", "Accepted task commit: " + receipt["publish_sha"])
                 prs = json.loads(gh(receipt, "pr", "list", "--head", receipt["branch"], "--base", receipt["base"], "--state", "all", "--json", PR_FIELDS))
                 require(len(prs) == 1, "created PR could not be reconciled; resume from receipt")
                 pr = prs[0]
@@ -2097,7 +2078,7 @@ elif a[:2] == ['pr', 'create']:
     head = a[a.index('--head')+1]; base = a[a.index('--base')+1]
     assert not [pr for pr in prs if pr['headRefName'] == head], 'duplicate PR'
     url = 'https://github.com/test/project/pull/%d' % (len(prs)+1)
-    prs.append({'number':len(prs)+1,'url':url,'headRefName':head,'baseRefName':base,'body':a[a.index('--body')+1],'headRefOid':remote('refs/heads/'+head),'headRepository':{'name':'project','owner':{'login':'test'}}, 'headRepositoryOwner':{'login':'test'},'isCrossRepository':False,'state':'OPEN','mergedAt':None,'mergeCommit':None,'autoMergeRequest':None})
+    prs.append({'number':len(prs)+1,'url':url,'headRefName':head,'baseRefName':base,'headRefOid':remote('refs/heads/'+head),'headRepository':{'name':'project','owner':{'login':'test'}}, 'headRepositoryOwner':{'login':'test'},'isCrossRepository':False,'state':'OPEN','mergedAt':None,'mergeCommit':None,'autoMergeRequest':None})
     save()
     print(url)
     if d.pop('interrupt_create',False): save(); sys.exit(1)
@@ -3655,16 +3636,6 @@ ctypes.CDLL(None).pthread_exit(None)
         self.assertEqual(self.g("ls-remote", "origin", "refs/heads/task/fixture").split()[0], self.sha)
         d = json.loads(self.data.read_text(encoding="utf-8"))
         self.assertEqual((d["pushs"], d.get("merges", 0), d["prs"][0]["autoMergeRequest"]), (1, 0, None))
-
-    def test_the_opened_pull_request_carries_the_review_record(self):
-        """Prediction: the pull request the helper opens, and may merge in the same call, holds the accepted review lines
-        below the accepted commit. Before: its body held the commit alone."""
-        self.allocate(); self.accept()
-        lines = ["Review 1: 1 HIGH (store, rung 1); fixed", "Review 2: clean"]
-        self.acceptance.write_text(json.dumps({**json.loads(self.acceptance.read_text(encoding="utf-8")), "record": lines}), encoding="utf-8")
-        self.complete("--mode", "pr")
-        self.assertEqual(json.loads(self.data.read_text(encoding="utf-8"))["prs"][0]["body"].splitlines(),
-                         ["Accepted task commit: " + self.sha, "", *lines])
 
     def test_pr_mode_disables_only_owned_auto_merge(self):
         self.allocate(); self.accept()

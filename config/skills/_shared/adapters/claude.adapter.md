@@ -34,5 +34,5 @@ whose executor exits without a submission waits for the next drain.
 
 A fresh read-only run in the checkout that holds the change, given the review prompt of `_shared/review-loop.md`, never the working conversation:
 `claude -p "<prompt>" --tools "Read,Glob,Grep" --strict-mcp-config --setting-sources ""`,
-plus `--model <model>` and `--effort <effort>` when pinned.
+plus `--model <model>` and `--effort <effort>` when pinned, and last `--add-dir "<folder of the diff file>"`: it reads nothing else outside the checkout.
 `<prompt>` is passed as one literal argument: the shell must not evaluate anything in it.

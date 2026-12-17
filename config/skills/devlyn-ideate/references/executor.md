@@ -19,7 +19,6 @@ The packet (`<receipt dir>/packet.json`) carries everything a fresh executor nee
 | `delivery` | `local-only`, `auto` or `pr`. |
 | `evidence_dir`, `runner` | Where loop evidence lives (`<worktree>/.devlyn/loop`, ignored by Git) and the runner argv. |
 | `submission`, `obligations` | Where to write the submission, and the completion obligations. |
-| `handed_back` | The submissions of earlier runs that parked this task; rebuild it from their invariants and cases, not from their code. |
 
 Writable tool caches go under `scratch`, for example `npm_config_cache=<scratch>/npm`: Codex's sandbox keeps caches in HOME read-only.
 
@@ -39,7 +38,7 @@ Run `runner` (`acceptance.py run --packet <packet>`) on the committed candidate 
 }
 ```
 
-`schema_version`, `task` and `source_sha` are required. A blocker `{"kind": "failed" | "needs-review", "detail": "<concrete question or cause>"}` records `[F]` with that reason and runs no checks; a question the autonomous policy leaves to the user becomes `needs-review`, never a weakened acceptance. When a family of findings fails again after you replaced its mechanism (`_shared/review-loop.md`, rung 3), or again after a rebuild, submit the sole blocker `{"kind": "parked", "detail": "<the invariant, every case, the mechanisms tried>"}` and exit: the task is not failed, the rest of the queue moves on, and the drain starts a fresh run that rebuilds it from those cases. Only when all that stops the task is a cause a later run can clear (network, service, login, usage limit), write no submission: name it in your final message, and the next drain runs the task again; any other blocker is submitted. Review lines go in the optional `record`, a list of strings the task's pull request carries.
+`schema_version`, `task` and `source_sha` are required. A blocker `{"kind": "failed" | "needs-review", "detail": "<concrete question or cause>"}` records `[F]` with that reason and runs no checks; a question the autonomous policy leaves to the user becomes `needs-review`, never a weakened acceptance. A task that reaches rung 4 of `_shared/review-loop.md` is submitted as `failed` with the detail `parked: <the invariant>` and that file's handoff, in full, under the submission key `handoff`. Only when all that stops the task is a cause a later run can clear (network, service, login, usage limit), write no submission: name it in your final message, and the next drain runs the task again; any other blocker is submitted.
 
 ## Review records
 
@@ -58,9 +57,8 @@ Each `review_requirements` ID needs review evidence: a JSON record under `<workt
   "contract_sha256": "<packet.contract.sha256>",
   "expected_sha256": "<packet.expected.sha256>",
   "requirements": ["R3"],
-  "findings": [{"id": "F1", "binding": true, "disposition": "resolved", "requirement": "R3", "summary": "<finding>",
-                "invariant": "<the one sentence it violates>", "cases": ["<each case found>"]}]
+  "findings": [{"id": "F1", "binding": true, "disposition": "resolved", "requirement": "R3", "summary": "<finding>"}]
 }
 ```
 
-A record counts only when it binds this task, the candidate source and both contract digests; any other well-formed record is reported under `ignored_reviews` (after a repair of a binding finding the candidate needs a later pass's record; a record without one also covers later commits that only settle its other findings, marked `resolved`, with the checks run again). A listed review or runner record that is unreadable or not this shape fails acceptance with its path named; keys a review record or finding adds beyond this shape, and a finding's optional `invariant` and `cases`, are ignored. The counted records' `requirements` must cover `review_requirements`. Each finding's `disposition` is `open`, `resolved` or `rejected` (`rejected` needs a `reason`); a CRITICAL or HIGH finding is `binding`, and an open one blocks acceptance. The loop requires no particular engine or number of reviewers.
+A record counts only when it binds this task, the candidate source and both contract digests; any other well-formed record is reported under `ignored_reviews` (a source change invalidates earlier reviews; the record for the changed source may come from a pass that reads only the change and the invariants it touches). A listed review or runner record that is unreadable or not this shape fails acceptance with its path named; keys a review record or finding adds beyond this shape are ignored. The counted records' `requirements` must cover `review_requirements`. Each finding's `disposition` is `open`, `resolved` or `rejected` (`rejected` needs a `reason`); an open binding finding blocks acceptance. The loop requires no particular engine or number of reviewers.

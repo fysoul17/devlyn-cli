@@ -5,6 +5,7 @@ change product verdicts or worker isolation. Direct work edits the current
 checkout, then delivers each completed, verified request with attributable
 changes. Finish the whole request, including steering received before acceptance;
 internal subtasks, messages and conversation end are not delivery boundaries.
+A slice parked under [review-loop.md](review-loop.md) stays out; the independent rest is delivered.
 Honor explicit batching or delivery holds; otherwise deliver completed requests
 without waiting for later requests.
 
@@ -154,15 +155,11 @@ In the allocated worktree, stage and commit only the task's changes: that commit
 is the candidate. Run its decisive checks on it, then review that commit
 ([review-loop.md](review-loop.md)); a repair is a new commit, in the same order. The
 helper never stages product files. Write a
-root acceptance file in the task worktree (`.devlyn/acceptance.json`), `record` holding the
-review lines the pull request carries:
+root acceptance file in the task worktree (`.devlyn/acceptance.json`):
 
 ```json
-{"kind":"direct","task":"<task identity>","source_sha":"<full commit>","checks":[{"command":"<actual check>","evidence":".devlyn/checks.log"}],"record":["Review 1: clean"]}
+{"kind":"direct","task":"<task identity>","source_sha":"<full commit>","checks":[{"command":"<actual check>","evidence":".devlyn/checks.log"}]}
 ```
-
-When one slice of the request cannot pass review, ship the independent ones as their own
-pull requests and park only that slice, as review-loop.md says.
 
 The owner accepts these checks; the helper preserves evidence bytes and does
 not independently prove the assertions. Acceptance binds exact source and

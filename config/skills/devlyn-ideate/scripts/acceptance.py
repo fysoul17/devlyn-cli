@@ -30,14 +30,13 @@ SKILLS = Path(__file__).resolve().parents[2]
 LOOP_DIR = ".devlyn/loop"
 QUEUE = "docs/specs/queue.md"
 SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-PARKED = "parked"  # The executor hands the task back for a fresh run; see sole_causes.
-BLOCKERS = ("failed", "needs-review", PARKED)
-INFRASTRUCTURE = "blocked-infrastructure"  # Earlier instructions offered it; see sole_causes.
+BLOCKERS = ("failed", "needs-review")
+INFRASTRUCTURE = "blocked-infrastructure"  # Earlier instructions offered it; see infrastructure_causes.
 REVIEW_KEYS = {"schema_version", "kind", "task", "engine", "model", "source_sha", "contract_sha256",
                "expected_sha256", "requirements", "findings"}
 # findings, cleanup, handoff and summary are unread; allow them so earlier-template submissions validate.
 SUBMISSION_KEYS = {"schema_version", "task", "source_sha", "runner_results", "reviews", "findings", "cleanup",
-                   "handoff", "assumptions", "record", "blockers", "summary"}
+                   "handoff", "assumptions", "blockers", "summary"}
 PACKET_KEYS = {"task", "worktree", "branch", "inputs_sha", "allocation_base", "contract", "expected", "meta",
                "requirements", "review_requirements"}
 
@@ -342,16 +341,6 @@ def dependency_names(work, commit):
     return {name for section in sections for name in section}
 
 
-def covers_later(packet, record, source):
-    """Whether a clean review also covers a later source: no binding finding of it was repaired, and the commits since then
-    settle its other findings. That they do nothing else is the executor's statement, as each disposition is."""
-    reviewed, findings = record["source_sha"], record["findings"]
-    return (isinstance(reviewed, str) and SHA_RE.fullmatch(reviewed) is not None
-            and all(f["disposition"] == "rejected" for f in findings if f["binding"])
-            and any(f["disposition"] == "resolved" for f in findings if not f["binding"])
-            and git(Path(packet["worktree"]), "merge-base", "--is-ancestor", reviewed, source, ok=(0, 1, 128)).returncode == 0)
-
-
 def review_problem(packet, record, source):
     """(problem, malformed): a malformed record fails acceptance; a well-formed record bound elsewhere does not count.
     Keys acceptance does not read are ignored: every key a blocking decision reads is required."""
@@ -372,7 +361,7 @@ def review_problem(packet, record, source):
         return "findings need id, boolean binding and disposition open|resolved|rejected (rejected needs a reason)", True
     if record["task"] != packet["task"]:
         return f"review is for task {record['task']!r}, not {packet['task']}", False
-    if record["source_sha"] != source and not covers_later(packet, record, source):
+    if record["source_sha"] != source:
         return f"review is bound to source {record['source_sha']}, not {source}", False
     if (record["contract_sha256"], record["expected_sha256"]) != (packet["contract"]["sha256"], packet["expected"]["sha256"]):
         return "review is bound to a different contract", False
@@ -396,7 +385,7 @@ def review_results(packet, paths, source):
             ignored.append({"path": str(path), "reason": problem})
             continue
         counted.append({"path": relative(work, record_path), "sha256": sha256(raw), "engine": record["engine"],
-                        "model": record["model"], "source_sha": record["source_sha"], "requirements": record["requirements"],
+                        "model": record["model"], "requirements": record["requirements"],
                         "open_binding_findings": [f["id"] for f in record["findings"] if f["binding"] and f["disposition"] == "open"]})
     return counted, ignored
 
@@ -406,7 +395,7 @@ def check_submission(packet, submission):
         raise AcceptanceError(f"submission keys must include schema_version, task, source_sha and stay within {sorted(SUBMISSION_KEYS)}")
     if (submission["schema_version"], submission["task"]) != (1, packet["task"]) or not isinstance(submission["source_sha"], str):
         raise AcceptanceError("submission is not schema 1 for this task with a string source_sha")
-    for key in ("runner_results", "reviews", "assumptions", "record"):
+    for key in ("runner_results", "reviews", "assumptions"):
         value = submission.get(key, [])
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise AcceptanceError(f"submission {key} must be a list of strings")
@@ -417,14 +406,15 @@ def check_submission(packet, submission):
         raise AcceptanceError(f"submission blockers must include {{kind, detail}} with kind in {sorted(BLOCKERS)}")
 
 
-def sole_causes(packet, path, kind):
-    """The details of an otherwise valid submission whose blockers are all of `kind`, else None. The drain runs the task
-    again after an infrastructure or a parked one; with any other blocker it fails."""
+def infrastructure_causes(packet, path):
+    """The details of an otherwise valid submission whose blockers are all infrastructure ones, else None. Its cause
+    is one a later run can clear, so the drain retires it once its writers have stopped and runs the task again; with any
+    other blocker it fails."""
     try:
         submission = read_json(path)
         blockers = submission.get("blockers") if isinstance(submission, dict) else None
         if not isinstance(blockers, list) or not blockers or not all(
-                isinstance(b, dict) and b.get("kind") == kind for b in blockers):
+                isinstance(b, dict) and b.get("kind") == INFRASTRUCTURE for b in blockers):
             return None
         check_submission(packet, submission)
     except AcceptanceError:
@@ -473,7 +463,7 @@ def accept(packet_path, submission_path, failure=None):
         if not failure:
             submission = read_json(submission_path)
             check_submission(packet, submission)
-            result.update(assumptions=submission.get("assumptions", []), record=submission.get("record", []))
+            result["assumptions"] = submission.get("assumptions", [])
             if submission.get("blockers"):
                 result["reasons"] = [f"{b['kind']}: {b['detail']}" for b in submission["blockers"]]
             else:
@@ -991,11 +981,11 @@ class AcceptanceTests(unittest.TestCase):
 
         def causes(**fields):
             path.write_text(json.dumps({"schema_version": 1, "task": "l.t", "source_sha": source, **fields}), encoding="utf-8")
-            return sole_causes(self.packet, path, INFRASTRUCTURE)
+            return infrastructure_causes(self.packet, path)
         self.assertEqual(causes(blockers=[infrastructure, dict(infrastructure, detail="login expired")]),
                          ["registry unreachable", "login expired"])
         self.assertEqual([causes(blockers=mixed), causes(blockers=[infrastructure], reviews="x"), causes(),
-                          sole_causes(self.packet, self.root / "missing.json", INFRASTRUCTURE)], [None] * 4)
+                          infrastructure_causes(self.packet, self.root / "missing.json")], [None] * 4)
         result = self.submit(source, blockers=mixed)
         self.assertEqual((result["verdict"], result["reasons"]), ("FAILED", ["blocked-infrastructure: registry unreachable", "failed: broken"]))
 
@@ -1034,35 +1024,14 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "ACCEPTED")
         self.assertEqual([item["path"] for item in result["ignored_reviews"]], [stale])
 
-    def test_a_clean_review_covers_the_later_commits_that_settle_its_minor_findings(self):
-        """Prediction: a review without a binding repair counts for a later candidate whose record marks another finding
-        resolved, and the result names the commit it read. It does not once a binding finding was repaired after it, nor
-        when the candidate does not descend from the commit it read. Before: every later commit needed a new pass."""
-        self.inputs(review=["R2"])
-        reviewed = self.product()
-        minor = {"id": "F1", "binding": False, "disposition": "resolved"}
-        rejected = {"id": "F2", "binding": True, "disposition": "rejected", "reason": "not reachable"}
-        source = self.product("ready again")
-        result = self.submit(source, reviews=[self.review(reviewed, findings=[minor, rejected])])
-        self.assertEqual((result["verdict"], [review["source_sha"] for review in result["reviews"]]), ("ACCEPTED", [reviewed]))
-        repaired = self.review(reviewed, findings=[minor, dict(rejected, disposition="resolved")])
-        self.assertIn("required review coverage missing for R2", " ".join(self.submit(source, reviews=[repaired])["reasons"]))
-        self.g("reset", "-q", "--hard", reviewed + "^")
-        other = self.product("ready elsewhere")
-        self.assertIn("required review coverage missing for R2",
-                      " ".join(self.submit(other, reviews=[self.review(reviewed, findings=[minor])])["reasons"]))
-
     def test_review_records_and_findings_ignore_other_keys(self):
-        """E2. Prediction: a review record with an extra top-level key and extra keys in a finding (the optional
-        `invariant` and `cases` of executor.md among them) counts, and an open binding finding carrying an extra key
-        still fails acceptance with its id named. Before: both records failed as "malformed review record", so the
-        outcome depended on which engine wrote the record."""
+        """E2. Prediction: a review record with an extra top-level key and an extra key in a finding counts, and an open
+        binding finding carrying an extra key still fails acceptance with its id named. Before: both records failed as
+        "malformed review record", so the outcome depended on which engine wrote the record."""
         self.inputs(review=["R2"])
         source = self.product()
         extra = {"evidence": ["checks pass"]}
-        finding = {"id": "F1", "binding": True, "disposition": "resolved", **extra, "invariant": "one send per request",
-                   "cases": ["resend after restart"]}
-        counted = self.review(source, "extra.json", **extra, findings=[finding])
+        counted = self.review(source, "extra.json", **extra, findings=[{"id": "F1", "binding": True, "disposition": "resolved", **extra}])
         result = self.submit(source, reviews=[counted])
         self.assertEqual((result["verdict"], [review["path"] for review in result["reviews"]]), ("ACCEPTED", [counted]))
         blocking = self.review(source, "open.json", findings=[{"id": "F2", "binding": True, "disposition": "open", **extra}])
