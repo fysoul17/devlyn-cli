@@ -38,7 +38,7 @@ Run `runner` (`acceptance.py run --packet <packet>`) on the committed candidate 
 }
 ```
 
-`schema_version`, `task` and `source_sha` are required. A blocker `{"kind": "failed" | "needs-review", "detail": "<concrete question or cause>"}` records `[F]` with that reason and runs no checks; a question the autonomous policy leaves to the user becomes `needs-review`, never a weakened acceptance. A task that reaches rung 4 of `_shared/review-loop.md` is submitted as `failed` with the detail `parked: <the invariant>` and that file's handoff, in full, under the submission key `handoff`. Only when all that stops the task is a cause a later run can clear (network, service, login, usage limit), write no submission: name it in your final message, and the next drain runs the task again; any other blocker is submitted.
+`schema_version`, `task` and `source_sha` are required. A blocker `{"kind": "failed" | "needs-review", "detail": "<concrete question or cause>"}` records `[F]` with that reason and runs no checks; a question the autonomous policy leaves to the user becomes `needs-review`, never a weakened acceptance. A task that `_shared/review-loop.md` parks is submitted as `failed`, its only blocker, with the detail `parked: <the invariant>`. Every submission carries that file's handoff under the key `handoff`. Only when all that stops the task is a cause a later run can clear (network, service, login, usage limit), write no submission: name it in your final message, and the next drain runs the task again; any other blocker is submitted.
 
 ## Review records
 

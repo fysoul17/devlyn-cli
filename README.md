@@ -49,7 +49,7 @@ The Devlyn defaults carry the North Star, seven principles (no workaround, no ov
 intent  →  direct work under the Devlyn defaults, or an ideate loop  →  ship
 ```
 
-Review runs without a person in the loop. A finding is one violated invariant, repaired for every case at the one place it must hold. When it comes back, its mechanism is replaced, then the slice is rebuilt fresh, then it is parked (not shipped, retried later) while the rest moves on. Agents ask you only when two of your requirements cannot both hold or a step needs authority they lack. The pull request body holds one line per review pass.
+Review runs without a person in the loop. A finding is one violated invariant, repaired for every case at the one place it must hold. When it comes back, its mechanism is replaced, then the slice is rebuilt fresh, then it is parked: the rest ships, you are told, and it is retried once at the end. Agents ask you only when two of your requirements cannot both hold or a step needs authority they lack. The pull request body holds one line per review pass.
 
 Non-Claude agents (Codex / omp / Pi / Grok): the default choice installs the skills for them. In Codex / omp / Pi, use `$devlyn-ideate`; in Grok, use `/devlyn-ideate`, the same slash-command form as Claude Code. A drain from any CLI other than Claude Code or Codex needs [a pinned executor](#executor--devlyn-engines).
 

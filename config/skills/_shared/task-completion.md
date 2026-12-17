@@ -105,9 +105,10 @@ belongs to this task and its prerequisites exist in the candidate baseline. Othe
 delta; if attribution or independence from unshipped work is unclear, preserve
 the checkout and report delivery blocked.
 
-Reuse prior check evidence only when the checked source and relevant execution
-inputs are unchanged; changed bases, conflict resolutions or other relevant
-differences require the affected checks again.
+Reuse prior
+check evidence only when the checked source and relevant execution inputs are
+unchanged; changed bases, conflict resolutions or other relevant differences
+require the affected checks again.
 
 Keep the original edits through pending or failed delivery; only reconciliation
 removes them. Preserve all other work and report anything left behind.
@@ -153,8 +154,8 @@ inputs when needed; cleanup is not an instruction to restart parked work.
 
 In the allocated worktree, stage and commit only the task's changes: that commit
 is the candidate. Run its decisive checks on it, then review that commit
-([review-loop.md](review-loop.md)); a repair is a new commit, in the same order. The
-helper never stages product files. Write a
+([review-loop.md](review-loop.md)). A repair is a new commit: run the checks on it again, and
+review it when review-loop.md calls for another pass. The helper never stages product files. Write a
 root acceptance file in the task worktree (`.devlyn/acceptance.json`):
 
 ```json
