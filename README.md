@@ -49,7 +49,7 @@ The Devlyn defaults carry the North Star, seven principles (no workaround, no ov
 intent  →  direct work under the Devlyn defaults, or an ideate loop  →  ship
 ```
 
-Review runs without a person in the loop. A finding is one violated invariant, repaired for every case at the one place it must hold. When it comes back, its mechanism is replaced, then the slice is rebuilt fresh, then it is parked: the rest ships, you are told, and it is retried once at the end. Agents ask you only when two of your requirements cannot both hold or a step needs authority they lack. The pull request body holds one line per review pass.
+Review runs without a person in the loop. A finding is one violated invariant, repaired for every case at the one place it must hold. Each repair first drops rules the agents can show they added themselves and your request holds without; every other rule stays, and harm the change newly causes still counts. When it comes back, its mechanism is replaced, then the slice is rebuilt fresh, then it is parked: the rest ships, you are told, and it is retried once at the end. Agents ask you only when two of your requirements cannot both hold or a step needs authority they lack. The pull request body holds one line per review pass and per dropped rule.
 
 `python3 <skills>/_shared/scorecard.py --repo <checkout>` prints the last seven days of any GitHub repository as four numbers: merges per day, hours from the first commit to the merge, size, and fix commits after the first. `--since` and `--until` choose other days. `<skills>` is the skills folder of your install: `.claude/skills` for Claude Code or `.agents/skills` for the other agents, in the project, or in your home folder for a global install. It needs `gh`, signed in.
 
