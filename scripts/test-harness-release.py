@@ -592,12 +592,13 @@ assert.deepEqual(fs.readdirSync(path.join(store, 'devlyn-cli')), []);
             self.assertEqual((data['ownership'], data['committed']), (expected, False))
 
     def test_previous_managed_instructions_are_outdated_and_cleanup_preserves_owner_bytes(self):
-        # Prediction: intact blocks from 4.2.0-4.3.20, 4.3.21, 4.3.36 and 4.3.37-4.3.38 are outdated. Cleanup removes only
+        # Prediction: intact blocks from 4.2.0-4.3.20, 4.3.21, 4.3.36, 4.3.37-4.3.38 and 4.3.39 are outdated. Cleanup removes only
         # their managed bytes.
         for commit, digest in (('c903a9c8', '4823ba898cdf99ce24366a3d1983af63cdb14d2e1b95b5bdafea49097f457ff5'),
                                ('f8597c46', '7d559f330bb426022b8166e0a0cbb77d25ca8d204d3ca6c1f4fbcb18c3963626'),
                                ('6d4831fb', '5e6fdd9e66242296b9a1e069a37798a19277adad4a788c08b6b94941973f33be'),
-                               ('66e3a2ae', '73a8ee805636c2e6a4655dc150afa57a775c843bec7f607559e1e27135a08d15')):
+                               ('66e3a2ae', '73a8ee805636c2e6a4655dc150afa57a775c843bec7f607559e1e27135a08d15'),
+                               ('d6d71f76', 'd4908880266a7043bd9735b834c9747ecd40fe467378196e6bfa57d7eed8511f')):
             with self.subTest(commit=commit):
                 self.assert_previous_block_upgrades(self.case / commit, commit, digest)
 
@@ -621,7 +622,7 @@ assert.deepEqual(fs.readdirSync(path.join(store, 'devlyn-cli')), []);
 
     def test_bare_earlier_instructions_are_outdated_and_removed(self):
         manifest = json.loads((self.package / 'bin/instruction-templates.json').read_bytes())
-        for version in ('4.3.36', '4.3.38'):
+        for version in ('4.3.36', '4.3.38', '4.3.39'):
             with self.subTest(version=version):
                 (self.case / version).mkdir()
                 repo = self.init_repo(self.case / version / 'repo')
