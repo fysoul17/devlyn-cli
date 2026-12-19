@@ -10,16 +10,23 @@ which test files it edited, and test lines per production line added by `fix` co
 
 The window is whole local days, both ends included; the default is the seven days ending today. Work that reached the
 branch without a pull request is not counted. Files and lines (added and deleted) are GitHub's totals for the pull
-request. The first commit is the earliest by author date. A commit's type is the conventional type its subject starts
-with (`refactor(scope)!:` is refactor). A test file is a path in a test or fixture folder, or named like a test
-(`*_test.go`, `*.test.ts`, `*.test.native.tsx`, `test_*.py`, `*_spec.rb`, Rust `tests.rs`, `FooTest.java`); a
-production line is a line of other source code. A commit edits an existing test when it changes or deletes lines of a
-file that was a test before it; added lines alone are a new test. A test file keeps its identity through renames. A
-pull request with more than the 100 commits one query lists, a commit listed twice or without a subject, or a typed
-commit whose diff git cannot show (one this checkout lacks, a merge, the oldest commit of a shallow clone) is unknown
-in the numbers that need every commit, and each such number says how many are unknown. A number with no commit to
-count from is "unknown", with why, never 0. Unless GitHub's answer is exactly this branch's merges in the window,
-whole, there is no scorecard.
+request. The first commit is the earliest by author date; a pull request with more than the 100 commits one query
+lists, or one listed twice or without a subject, has no first commit or later fixes. A commit's type is the
+conventional type its subject starts with (`refactor(scope)!:` is refactor). A test file is a path in a test or
+fixture folder, or named like a test (`*_test.go`, `*.test.ts`, `*.test.native.tsx`, `test_*.py`, `*_spec.rb`, Rust
+`tests.rs`, `FooTest.java`); a production line is a line of other source code.
+
+A commit edits an existing test when it changes or deletes lines of a file that was a test before the commit; added
+lines alone are a new test. Test files are listed by the path they had before the edit, so a test renamed in the
+window appears under each name it was edited under; a byte that is not UTF-8 prints as \\xNN and a backslash as \\\\.
+
+Each number read from git stands beside plain counts: `listed`, the typed commits in pull requests whose commits
+GitHub listed whole; `counted`, those in pull requests whose typed commits git all showed, which the number is
+computed from; `unlisted_pull_requests`, pull requests not listed whole (more than 100 commits, or one listed twice or
+without a subject); and `unread_pull_requests`, pull requests with a typed commit git did not show: one this checkout
+lacks, a merge (its own lines cannot be told from what it brings in), a parentless commit of a shallow checkout, or
+any commit read while git printed a warning, such as skipped rename detection. A number with nothing to count from is
+null. Unless GitHub's answer is exactly this branch's merges in the window, whole, there is no scorecard.
 """
 from __future__ import annotations
 
@@ -62,6 +69,7 @@ QUERY = """query($q: String!, $endCursor: String) {
   }
 }"""
 Pull = collections.namedtuple("Pull", "files lines commits hours fixes listed")
+Typed = collections.namedtuple("Typed", "listed counted unlisted unread")
 
 
 def commit_type(subject):
@@ -83,17 +91,18 @@ def path_kind(path):
 
 
 def run(tool, repo, args, command, stdin=None):
+    """What the command printed, out and err, when it succeeds."""
     try:
         result = subprocess.run([*command, *args], cwd=repo, input=stdin, capture_output=True)
     except OSError as exc:
         raise ValueError(f"cannot run {tool} in {repo}: {exc}") from exc
     if result.returncode != 0:
         raise ValueError(f"{tool} {' '.join(args[:2])}: {result.stderr.decode('utf-8', 'replace').strip()}")
-    return result.stdout
+    return result.stdout, result.stderr
 
 
 def gh(repo, *args, command=("gh",)):
-    return json.loads(run("gh", repo, args, command))
+    return json.loads(run("gh", repo, args, command)[0])
 
 
 def git(repo, *args, stdin, command=("git",)):
@@ -101,34 +110,35 @@ def git(repo, *args, stdin, command=("git",)):
 
 
 def changes(repo, oids, git=git):
-    """Each commit's changed files as (path before, path after, lines added, lines deleted), by git in `repo` with
-    renames followed and a binary file as no lines; a path keeps its bytes (undecodable ones as surrogates). A commit is
-    in the answer only when git showed its diff: one the checkout lacks, a merge (its own lines cannot be told from what
-    it brings in) and the oldest commit of a shallow clone are not; a root commit is read whole."""
+    """Each commit's changed files as (path before, path after, lines added, lines deleted), by git in `repo` with every
+    rename followed and a binary file as no lines; a path keeps its bytes (undecodable ones as surrogates). A commit is
+    in the answer only when git showed its diff: not one the checkout lacks, a merge, or a parentless commit of a
+    shallow checkout (its parents may be cut off), and none at all when git warns while reading them."""
     def lines(ids):
         return "".join(f"{oid}\n" for oid in ids).encode()
     asked = sorted(set(oids))
     if not asked:
         return {}
-    kinds = [line.split() for line in git(repo, "cat-file", "--batch-check", stdin=lines(asked)).splitlines()]
+    kinds = [line.split() for line in git(repo, "cat-file", "--batch-check", stdin=lines(asked))[0].splitlines()]
     if [kind[:1] for kind in kinds] != [[oid.encode()] for oid in asked]:
         raise ValueError("git cat-file gave an answer the scorecard cannot read")
     present = [kind[0].decode() for kind in kinds if kind[1:2] == [b"commit"]]
     if not present:
         return {}
     lineage = [line.split() for line in git(repo, "rev-list", "--no-walk=unsorted", "--parents", "--stdin",
-                                             stdin=lines(present)).decode().splitlines()]
+                                             stdin=lines(present))[0].decode().splitlines()]
     if sorted(line[:1] for line in lineage) != [[oid] for oid in sorted(present)]:
         raise ValueError("git rev-list gave an answer the scorecard cannot read")
-    shallow = set()
-    if any(len(line) == 1 for line in lineage):
-        boundary = Path(repo, git(repo, "rev-parse", "--git-path", "shallow", stdin=None).decode().strip())
-        shallow = set(boundary.read_text().split()) if boundary.is_file() else set()
-    readable = {line[0] for line in lineage if len(line) == 2 or (len(line) == 1 and line[0] not in shallow)}
+    real_roots = any(len(line) == 1 for line in lineage) and git(
+        repo, "rev-parse", "--is-shallow-repository", stdin=None)[0].strip() == b"false"
+    readable = {line[0] for line in lineage if len(line) == 2 or (len(line) == 1 and real_roots)}
     if not readable:
         return {}
-    tokens = [token.decode("utf-8", "surrogateescape") for token in git(
-        repo, "diff-tree", "--stdin", "--always", "--root", "-r", "-M", "-z", "--numstat", stdin=lines(sorted(readable))).split(b"\0")]
+    out, warned = git(repo, "diff-tree", "--stdin", "--always", "--root", "-r", "-M", "-l0", "-z", "--numstat",
+                      stdin=lines(sorted(readable)))
+    if warned.strip():
+        return {}
+    tokens = [token.decode("utf-8", "surrogateescape") for token in out.split(b"\0")]
     found, files, index = {}, None, 0
     try:
         while index < len(tokens):
@@ -160,8 +170,8 @@ def midnight(day):
 
 def admit(answer, base, start, end):
     """Each pull request merged into `base` in [start, end), as many as GitHub counts and each read whole, as a Pull
-    whose hours, fixes and listed commits (author date, subject, oid) are None unless every commit is listed once, with
-    its subject; any other answer is an error, so no number comes from a partial list."""
+    whose hours, fixes and listed commits (oid, subject) are None unless every commit is listed once, with its
+    subject; any other answer is an error, so no number comes from a partial list."""
     try:
         pages = [page["data"]["search"] for page in answer]
         if not pages:
@@ -190,7 +200,7 @@ def admit(answer, base, start, end):
                                  int(pr["commits"]["totalCount"]),
                                  (merged - commits[0][0]).total_seconds() / 3600 if whole else None,
                                  sum(commit_type(subject) == "fix" for _, subject, _ in commits[1:]) if whole else None,
-                                 tuple(commits) if whole else None))
+                                 tuple((oid, subject) for _, subject, oid in commits) if whole else None))
         return admitted
     except SHAPE as exc:
         raise ValueError(f"GitHub's answer lacks what the scorecard reads: {exc!r}") from exc
@@ -204,37 +214,35 @@ def spread(values):
     return {"median": round(cuts[4], 1), "p90": round(cuts[8], 1)}
 
 
-def share(name, part, whole, why, scale=100, digits=1):
-    return {name: round(scale * part / whole, digits)} if whole else {name: "unknown", "why": why}
-
-
-def untyped(kind, unknown, unshown):
-    """Why a number has no typed commit to count from: git could not show the ones listed, the pull requests whose
-    commits are not all listed may hold some, or none in the window is typed."""
-    if unshown:
-        return f"git could not show the commits typed {kind}"
-    if unknown:
-        return f"no listed commit is typed {kind}; some pull requests do not list all their commits"
-    return f"no commit in the window is typed {kind}"
+def ratio(part, whole, scale=100, digits=1):
+    return round(scale * part / whole, digits) if whole else None
 
 
 def shown(path):
-    return path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    """A path as text that no other path prints as: a backslash doubled, then each byte that is not UTF-8 as \\xNN."""
+    return path.replace("\\", "\\\\").encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+def evidence(commits):
+    return {"listed": len(commits.listed), "counted": len(commits.counted), "unlisted_pull_requests": commits.unlisted,
+            "unread_pull_requests": commits.unread}
 
 
 def typed(prs, types, found):
-    """The commits typed one of `types` in every pull request whose such commits git showed, each commit once; how many
-    pull requests are unknown; and whether a listed commit so typed is one git could not show."""
-    commits, unknown, unshown = {}, 0, False
+    """The commits typed one of `types` in pull requests listed whole, each once; those in pull requests whose such
+    commits git all showed; and how many pull requests are not listed whole, and how many have one git did not show."""
+    listed, counted, unlisted, unread = set(), set(), 0, 0
     for pr in prs:
-        own = {oid: subject for _, subject, oid in pr.listed or () if commit_type(subject) in types}
-        unread = not own.keys() <= found.keys()
-        unshown = unshown or unread
-        if pr.listed is None or unread:
-            unknown += 1
+        if pr.listed is None:
+            unlisted += 1
+            continue
+        own = {oid for oid, subject in pr.listed if commit_type(subject) in types}
+        listed |= own
+        if own <= found.keys():
+            counted |= own
         else:
-            commits.update(own)
-    return commits, unknown, unshown
+            unread += 1
+    return Typed(listed, counted, unlisted, unread)
 
 
 def scorecard(repo, since, until, gh=gh):
@@ -249,23 +257,16 @@ def scorecard(repo, since, until, gh=gh):
     search = f"repo:{name} is:pr is:merged base:{base} merged:{start.isoformat()}..{(end - datetime.timedelta(seconds=1)).isoformat()}"
     prs = admit(gh(repo, "api", "graphql", "--hostname", host, "--paginate", "--slurp", "-f", f"query={QUERY}", "-f", f"q={search}"),
                 base, start, end)
-    found = changes(repo, [oid for pr in prs for _, _, oid in pr.listed or ()])
-    preserving, preserving_unknown, preserving_unshown = typed(prs, PRESERVING, found)
-    fixes, fixes_unknown, fixes_unshown = typed(prs, {"fix"}, found)
-    # A file is one through its renames, in the order the commits were written, and is shown by its latest name.
-    identity, latest, edited, editing = {}, [], collections.Counter(), set()
-    for _, oid in sorted({(when, oid) for pr in prs for when, _, oid in pr.listed or () if oid in found}):
-        for before, after, _, deleted in found[oid]:
-            key = identity.pop(before, None)
-            if key is None:
-                key = len(latest)
-                latest.append(before)
-            if oid in preserving and deleted and path_kind(before) == "test":
-                edited[key] += 1
-                editing.add(oid)
-            identity[after], latest[key] = key, after
+    found = changes(repo, [oid for pr in prs for oid, subject in pr.listed or () if commit_type(subject) in PRESERVING | {"fix"}])
+    preserving = typed(prs, PRESERVING, found)
+    edited, editing = collections.Counter(), 0
+    for oid in preserving.counted:
+        tests = {before for before, _, _, deleted in found[oid] if deleted and path_kind(before) == "test"}
+        edited.update(tests)
+        editing += bool(tests)
+    fixes = typed(prs, {"fix"}, found)
     lines = collections.Counter()
-    for oid in fixes:
+    for oid in fixes.counted:
         for _, after, added, _ in found[oid]:
             lines[path_kind(after)] += added
     hours, after_first = [pr.hours for pr in prs if pr.hours is not None], [pr.fixes for pr in prs if pr.fixes is not None]
@@ -275,26 +276,22 @@ def scorecard(repo, since, until, gh=gh):
         "merged": {"total": len(prs), "per_day": round(len(prs) / days, 1)},
         "hours_first_commit_to_merge": {**spread(hours), "unknown": len(prs) - len(hours)},
         "size": {"files": spread([pr.files for pr in prs]), "lines": spread([pr.lines for pr in prs]),
-                 "over_2000_lines_percent": round(100 * sum(pr.lines > 2000 for pr in prs) / len(prs), 1) if prs else None},
+                 "over_2000_lines_percent": ratio(sum(pr.lines > 2000 for pr in prs), len(prs))},
         "commits_per_pull_request": {"mean": round(statistics.fmean(pr.commits for pr in prs), 1) if prs else None},
         "fix_commits_after_first": {**spread(after_first), "unknown": len(prs) - len(after_first)},
         "behavior_preserving_commits": {
-            "total": len(preserving), "editing_existing_tests": len(editing),
-            **share("percent", len(editing), len(preserving), untyped("refactor, style or perf", preserving_unknown, preserving_unshown)),
-            "unknown": preserving_unknown,
+            **evidence(preserving), "editing_existing_tests": editing, "percent": ratio(editing, len(preserving.counted)),
             "test_files": [{"path": path, "edits": edits} for path, edits in
-                           sorted(((shown(latest[key]), edits) for key, edits in edited.items()), key=lambda row: (-row[1], row[0]))]},
+                           sorted(((shown(path), edits) for path, edits in edited.items()), key=lambda row: (-row[1], row[0]))]},
         "fix_commit_test_lines": {
-            "fix_commits": len(fixes), "test_lines": lines["test"], "production_lines": lines["code"],
-            **share("per_production_line", lines["test"], lines["code"],
-                    "no readable fix commit added a production line" if fixes else untyped("fix", fixes_unknown, fixes_unshown), scale=1, digits=2),
-            "unknown": fixes_unknown},
+            **evidence(fixes), "test_lines": lines["test"], "production_lines": lines["code"],
+            "per_production_line": ratio(lines["test"], lines["code"], scale=1, digits=2)},
     }
 
 
 def main(argv=None):
     runpy.run_path(str(Path(__file__).resolve().with_name("platform-support.py")))["configure_utf8"]()
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__, usage=argparse.SUPPRESS, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--since", type=datetime.date.fromisoformat)
@@ -319,17 +316,23 @@ def main(argv=None):
 
 
 def isolated_git(home):
-    """Patches the environment so git sees no repository, index, object store, settings or identity of the caller's:
-    every GIT_* variable goes, and the home folder, the settings folder and the global settings lie under `home`."""
+    """Patches the environment so git sees no repository, index, object store, settings, attributes or identity of the
+    caller's: every GIT_* variable goes, the system's settings and attributes are off, and the home folder, the
+    settings folder and the global settings lie under `home`."""
     env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), GIT_CONFIG_GLOBAL=str(home / "no-config"),
-               GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL="a@example", GIT_COMMITTER_NAME="a",
-               GIT_COMMITTER_EMAIL="a@example")
+               GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL="a@example",
+               GIT_COMMITTER_NAME="a", GIT_COMMITTER_EMAIL="a@example")
     return mock.patch.dict(os.environ, env, clear=True)
 
 
 def same(path, added, deleted):
     return path, path, added, deleted
+
+
+def answering(answers, warning=b""):
+    """A fake git that answers each command by its name, and warns from diff-tree."""
+    return lambda repo, *args, stdin: (answers[args[0]], warning if args[0] == "diff-tree" else b"")
 
 
 class ScorecardTests(unittest.TestCase):
@@ -338,7 +341,8 @@ class ScorecardTests(unittest.TestCase):
     FIXTURE = [  # name, subject, files written over the commit before (None deletes one)
         ("first", "feat: first", {"src/core.py": "a\nb\nc\n", "tests/test_core.py": "t1\nt2\nt3\n", "src/__tests__/view.test.tsx": "v1\nv2\n",
                                   "tests/fixtures/blob.bin": b"\x00\x01", "tests/test_move.py": "m1\nm2\nm3\nm4\nm5\nm6\n",
-                                  "src/shared.py": "s1\ns2\ns3\ns4\ns5\ns6\n"}),
+                                  "src/shared.py": "s1\ns2\ns3\ns4\ns5\ns6\n", "tests/test_a.py": "a1\na2\na3\na4\na5\na6\n",
+                                  "tests/test_c.py": "c1\nc2\nc3\nc4\nc5\nc6\n"}),
         ("split", "refactor(core): split", {"src/core.py": "a\nB\nc\n", "tests/test_core.py": "t1\nT2\nt3\n"}),
         ("word", "Refactor the parser", {"tests/test_core.py": "t1\nT2\nT3\n"}),
         ("revert", 'Revert "refactor(core): split"', {"tests/test_core.py": "t1\nt2\nT3\n"}),
@@ -357,27 +361,30 @@ class ScorecardTests(unittest.TestCase):
         ("into", "refactor: a helper moves into tests", {"src/shared.py": None, "tests/shared.py": "s1\ns2\nS3\ns4\ns5\ns6\n"}),
         ("rename", "chore: rename the core test", {"tests/test_core.py": None, "tests/test_main.py": "t1\nt2\nt3\nu1\nu2\nu3\nu4\nu5\n"}),
         ("again", "refactor: the renamed test", {"tests/test_main.py": "t1\nt2\nt3\nu1\nu2\nu3\nu4\nU5\n"}),
-        ("reuse", "feat: a new core test", {"tests/test_core.py": "r1\nr2\n"}),
-        ("reedit", "refactor: the new core test", {"tests/test_core.py": "r1\nR2\n"}),
+        ("pair", "refactor: two tests renamed with edits", {"tests/test_a.py": None, "tests/test_b.py": "a1\na2\nA3\na4\na5\na6\n",
+                                                            "tests/test_c.py": None, "tests/test_d.py": "c1\nc2\nC3\nc4\nc5\nc6\n"}),
     ]
 
     @classmethod
     def setUpClass(cls):
-        """A checkout whose commits the git numbers read. Every git this self-test runs, the scorecard's own included,
-        runs under isolated_git, so the caller's repository and settings stay out of it."""
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
-        patch = isolated_git(Path(folder.name))
+        cls.repo, cls.made = cls.fixture(Path(folder.name), cls.addClassCleanup)
+
+    @classmethod
+    def fixture(cls, home, cleanup):
+        """The one way in: git is isolated under `home` from here until `cleanup` runs, for every git after it, the
+        scorecard's own included; then the checkout is built in home/repo."""
+        patch = isolated_git(home)
         patch.start()
-        cls.addClassCleanup(patch.stop)
-        cls.repo = Path(folder.name, "repo")
-        cls.made = cls.build(cls.repo)
+        cleanup(patch.stop)
+        return home / "repo", cls.build(home / "repo")
 
     @classmethod
     def build(cls, root):
         """The fixture in `root`, as name -> (oid, subject, order made): the commits above, a side branch merged by a
-        typed merge, two commits whose paths are not UTF-8 (written straight into git's objects, which any byte names
-        may hold), and a one-commit shallow clone of the side branch in root/shallow."""
+        typed merge, two commits whose paths are not UTF-8 or hold a backslash (written straight into git's objects,
+        which any byte names may hold), and a one-commit shallow clone of the side branch in root/shallow."""
         def git(*args, stdin=None, cwd=root):
             return subprocess.run(["git", *args], cwd=cwd, input=stdin, check=True, capture_output=True).stdout.decode().strip()
 
@@ -397,10 +404,10 @@ class ScorecardTests(unittest.TestCase):
 
         def tree(text):
             blob = git("hash-object", "-w", "--stdin", stdin=text).encode()
-            folder = git("mktree", "-z", stdin=b"".join(b"100644 blob %s\t%s\0" % (blob, name) for name in (b"\xfe.py", b"\xff.py")))
+            folder = git("mktree", "-z", stdin=b"".join(b"100644 blob %s\t%s\0" % (blob, name) for name in (b"\xfe.py", b"\xff.py", b"\\xff.py")))
             return git("mktree", stdin=f"040000 tree {folder}\ttests\n".encode())
 
-        root.mkdir()
+        root.mkdir(parents=True)
         git("init", "-q")
         for row in cls.FIXTURE:
             commit(*row)
@@ -463,8 +470,9 @@ class ScorecardTests(unittest.TestCase):
         return scorecard(self.repo, *self.DAYS, answer)
 
     def test_git_in_the_self_test_never_reaches_the_callers_repository(self):
-        """Prediction: with every variable that points git at a repository, work tree, index, object store or settings
-        naming another repository, building and reading the fixture leaves that repository byte for byte as it was."""
+        """Prediction: with every variable that points git at a repository, work tree, index, object store, settings or
+        attributes naming another repository, the fixture's own way in builds and reads it, git sees only the isolated
+        variables, and that other repository stays byte for byte as it was."""
         with tempfile.TemporaryDirectory() as folder:
             sentinel, dot = Path(folder, "sentinel"), Path(folder, "sentinel", ".git")
             sentinel.mkdir()
@@ -479,13 +487,21 @@ class ScorecardTests(unittest.TestCase):
                       "GIT_OBJECT_DIRECTORY": str(dot / "objects"), "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(dot / "objects"),
                       "GIT_COMMON_DIR": str(dot), "GIT_CONFIG": str(dot / "config"), "GIT_CONFIG_GLOBAL": str(dot / "config"),
                       "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "caller",
-                      "GIT_CEILING_DIRECTORIES": folder, "HOME": str(sentinel), "XDG_CONFIG_HOME": str(sentinel)}
+                      "GIT_ATTR_SOURCE": "HEAD", "GIT_SHALLOW_FILE": str(dot / "HEAD"), "GIT_CEILING_DIRECTORIES": folder,
+                      "HOME": str(sentinel), "XDG_CONFIG_HOME": str(sentinel)}
+            patch = mock.patch.dict(os.environ, caller)
+            patch.start()
+            self.addCleanup(patch.stop)
             try:
-                with mock.patch.dict(os.environ, caller), isolated_git(Path(folder)):
-                    made = self.build(Path(folder, "repo"))
-                    found = changes(Path(folder, "repo"), [made["split"][0]])
+                repo, made = self.fixture(Path(folder, "home"), self.addCleanup)
+                found = changes(repo, [made["split"][0]])
             finally:
                 self.assertEqual(snapshot(), before, "the caller's repository changed")
+            home = Path(folder, "home")
+            self.assertEqual({name.upper(): value for name, value in os.environ.items() if name.upper().startswith("GIT_")}, {
+                "GIT_CONFIG_GLOBAL": str(home / "no-config"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example"})
+            self.assertEqual((os.environ["HOME"], os.environ["XDG_CONFIG_HOME"]), (str(home), str(home / ".config")))
             self.assertEqual(found, {made["split"][0]: [same("src/core.py", 1, 1), same("tests/test_core.py", 1, 1)]})
 
     def test_the_query_reads_every_field_the_numbers_need_on_every_page(self):
@@ -527,25 +543,40 @@ class ScorecardTests(unittest.TestCase):
 
     def test_git_reads_what_each_commit_changed(self):
         """Prediction per row: an edit is its added and deleted lines under the path before and after it, a move is its
-        old and new path, a binary file is no lines, a root commit is read whole, an empty commit changed nothing, a
-        path keeps its spaces, letters and bytes; a merge, a commit the checkout lacks, the oldest commit of a shallow
-        clone and a commit git names without its diff are absent."""
+        old and new path however many files move at once and whatever rename limit the caller set, a binary file is no
+        lines, a root commit is read whole, an empty commit changed nothing, a path keeps its spaces, letters and
+        bytes; a merge, a commit the checkout lacks and a commit git names without its diff are absent, so is every
+        parentless commit of a shallow checkout, a true root included, whichever file makes it shallow; and when git
+        warns while reading, every commit is absent."""
+        pair = [("tests/test_a.py", "tests/test_b.py", 1, 1), ("tests/test_c.py", "tests/test_d.py", 1, 1)]
         found = changes(self.repo, [self.oid(name) for name in ("first", "split", "move", "binary", "merge", "empty", "fix",
-                                                                  "out", "bytes_edit", "split")] + ["f" * 40])
+                                                                  "out", "pair", "bytes_edit", "split")] + ["f" * 40])
         self.assertEqual({oid: sorted(files) for oid, files in found.items()}, {
             self.oid("first"): [same("src/__tests__/view.test.tsx", 2, 0), same("src/core.py", 3, 0), same("src/shared.py", 6, 0),
-                                same("tests/fixtures/blob.bin", 0, 0), same("tests/test_core.py", 3, 0), same("tests/test_move.py", 6, 0)],
+                                same("tests/fixtures/blob.bin", 0, 0), same("tests/test_a.py", 6, 0), same("tests/test_c.py", 6, 0),
+                                same("tests/test_core.py", 3, 0), same("tests/test_move.py", 6, 0)],
             self.oid("split"): [same("src/core.py", 1, 1), same("tests/test_core.py", 1, 1)],
             self.oid("move"): [("src/__tests__/view.test.tsx", "src/__tests__/panel.test.tsx", 0, 0)],
             self.oid("binary"): [same("tests/fixtures/blob.bin", 0, 0)],
             self.oid("empty"): [],
             self.oid("fix"): [same("docs/메모 notes.md", 5, 0), same("src/core.py", 2, 0), same("tests/test_core.py", 4, 0)],
             self.oid("out"): [("tests/test_move.py", "src/move_helpers.py", 1, 1)],
-            self.oid("bytes_edit"): [same("tests/\udcfe.py", 1, 1), same("tests/\udcff.py", 1, 1)]})
+            self.oid("pair"): pair,
+            self.oid("bytes_edit"): [same("tests/\\xff.py", 1, 1), same("tests/\udcfe.py", 1, 1), same("tests/\udcff.py", 1, 1)]})
         self.assertEqual(changes(self.repo, []), {})
+        limited = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.renameLimit", "GIT_CONFIG_VALUE_0": "1"}
+        with mock.patch.dict(os.environ, limited):
+            self.assertEqual({oid: sorted(files) for oid, files in changes(self.repo, [self.oid("pair")]).items()}, {self.oid("pair"): pair})
         self.assertEqual(changes(self.repo / "shallow", [self.oid("side"), self.oid("fix")]), {})
-        unsaid = {"cat-file": b"f" * 40 + b" commit 1\n", "rev-list": b"f" * 40 + b" " + b"e" * 40 + b"\n", "diff-tree": b""}
-        self.assertEqual(changes(".", ["f" * 40], lambda repo, *args, stdin: unsaid[args[0]]), {})
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "shallow").write_text(self.oid("split") + "\n")
+            with mock.patch.dict(os.environ, GIT_SHALLOW_FILE=str(Path(folder, "shallow"))):
+                self.assertEqual(list(changes(self.repo, [self.oid("first"), self.oid("split"), self.oid("fix")])), [self.oid("fix")])
+        said = {"cat-file": b"f" * 40 + b" commit 1\n", "rev-list": b"f" * 40 + b" " + b"e" * 40 + b"\n",
+                "diff-tree": b"f" * 40 + b"\0" + b"1\t1\tsrc/a.py\0"}
+        self.assertEqual(changes(".", ["f" * 40], answering(said)), {"f" * 40: [same("src/a.py", 1, 1)]})
+        self.assertEqual(changes(".", ["f" * 40], answering({**said, "diff-tree": b""})), {})
+        self.assertEqual(changes(".", ["f" * 40], answering(said, warning=b"warning: exhaustive rename detection was skipped\n")), {})
 
     def test_numbers(self):
         """Prediction per row: the first commit is the earliest by author date, wherever GitHub lists it; hours run from
@@ -593,13 +624,13 @@ class ScorecardTests(unittest.TestCase):
     def test_test_edits_and_fix_lines(self):
         """Prediction per row: a refactor, style or perf commit edits tests when it deletes or changes lines of a file
         that was a test before it, so a new test, an added assertion, a move without edits and a production file moved
-        into a test folder do not, and a test moved out with edits does; a test file is one entry through its renames,
-        under its latest name, and a new file at a name one left is another; two paths that are not UTF-8 stay two; a
-        subject without a type is not typed; a commit in two pull requests counts once; a fix's lines are its added
-        lines by kind, a binary file none; a pull request is unknown in a number when its commits are not all listed
-        once or git cannot show one it needs (a merge, one the checkout lacks), and no other; a number with nothing
-        to count from is unknown, never 0, with why: git could not show the typed commits, the pull requests with
-        unlisted commits may hold some, none is typed, or no fix added a production line."""
+        into a test folder do not, and a test moved out with edits does; test files are counted by the path they had
+        before the edit, so a renamed test appears under each name it was edited under, and two paths print apart
+        whatever bytes or backslashes they hold; a subject without a type is not typed; a commit in two pull requests
+        counts once; a fix's lines are its added lines by kind, a binary file none; each number is computed from the
+        pull requests whose typed commits git all showed and stands beside the typed commits listed, those counted,
+        the pull requests not listed whole and those with a typed commit git did not show (a merge, one the checkout
+        lacks); with nothing to count from, a number is null."""
         one = self.pull(1, 10, self.listed("first", "split", "word", "revert", "move"))
         two = self.pull(2, 10, self.listed("perf", "add", "tidy", "fix", "binary"))
         stacked = self.pull(3, 10, self.listed("split", "empty"))
@@ -607,63 +638,51 @@ class ScorecardTests(unittest.TestCase):
         lacked = self.pull(5, 10, [(1, "refactor: gone")])
         untyped = self.pull(6, 10, self.listed("word", "revert"))
         tests_only = self.pull(7, 10, self.listed("tests_only"))
-        renames = self.pull(8, 10, self.listed("insert", "out", "into", "rename", "again", "reuse", "reedit"))
+        renames = self.pull(8, 10, self.listed("insert", "out", "into", "rename", "again", "pair"))
         raw = self.pull(9, 10, self.listed("bytes_base", "bytes_edit"))
         native = self.pull(10, 10, self.listed("native"))
         merge = self.pull(11, 10, self.listed("merge"))
         lacked_fix = self.pull(12, 10, [(1, "fix: gone")])
         twice = self.pull(13, 10, self.listed("fix", "fix"))
-        none = {"fix_commits": 0, "test_lines": 0, "production_lines": 0, "per_production_line": "unknown"}
-        unshown_fix = {**none, "why": "git could not show the commits typed fix", "unknown": 1}
+        part = self.pull(14, 10, self.listed("fix") + [(9, "fix: gone")])
+
+        def fixes(listed, counted, test, production, ratio, unlisted=0, unread=0):
+            return {"fix_commit_test_lines": {"listed": listed, "counted": counted, "test_lines": test, "production_lines": production,
+                                              "per_production_line": ratio, "unlisted_pull_requests": unlisted,
+                                              "unread_pull_requests": unread}}
+
+        def preserving(listed, counted, editing, percent, files=(), unlisted=0, unread=0):
+            return {"behavior_preserving_commits": {"listed": listed, "counted": counted, "editing_existing_tests": editing,
+                                                    "percent": percent, "unlisted_pull_requests": unlisted, "unread_pull_requests": unread,
+                                                    "test_files": [{"path": path, "edits": edits} for path, edits in files]}}
         rows = [
             ("every case at once", [one, two, stacked, over, lacked], {
                 "size": {"files": {"median": 1.0, "p90": 1.0}, "lines": {"median": 1.0, "p90": 1201.0}, "over_2000_lines_percent": 20.0},
                 "commits_per_pull_request": {"mean": 22.8},
-                "behavior_preserving_commits": {"total": 6, "editing_existing_tests": 2, "percent": 33.3, "unknown": 2,
-                                                "test_files": [{"path": "tests/test_core.py", "edits": 2},
-                                                               {"path": "src/__tests__/panel.test.tsx", "edits": 1}]},
-                "fix_commit_test_lines": {"fix_commits": 2, "test_lines": 4, "production_lines": 2, "per_production_line": 2.0,
-                                          "unknown": 1}}),
-            ("edits read by the file before them, through renames, by their bytes", [one, two, renames, raw], {
-                "behavior_preserving_commits": {"total": 11, "editing_existing_tests": 6, "percent": 54.5, "unknown": 0,
-                                                "test_files": [{"path": "tests/test_main.py", "edits": 3},
-                                                               {"path": "src/__tests__/panel.test.tsx", "edits": 1},
-                                                               {"path": "src/move_helpers.py", "edits": 1},
-                                                               {"path": "tests/\\xfe.py", "edits": 1},
-                                                               {"path": "tests/\\xff.py", "edits": 1},
-                                                               {"path": "tests/test_core.py", "edits": 1}]}}),
-            ("a test named with two suffixes", [native], {
-                "fix_commit_test_lines": {"fix_commits": 1, "test_lines": 4, "production_lines": 1, "per_production_line": 4.0,
-                                          "unknown": 0}}),
-            ("a typed merge", [merge], {"fix_commit_test_lines": unshown_fix}),
-            ("a fix the checkout lacks", [lacked_fix], {"fix_commit_test_lines": unshown_fix}),
-            ("a fix the checkout lacks beside one it has", [lacked_fix, two], {
-                "fix_commit_test_lines": {"fix_commits": 2, "test_lines": 4, "production_lines": 2, "per_production_line": 2.0,
-                                          "unknown": 1}}),
-            ("a refactor the checkout lacks", [lacked], {
-                "behavior_preserving_commits": {"total": 0, "editing_existing_tests": 0, "percent": "unknown",
-                                                "why": "git could not show the commits typed refactor, style or perf", "unknown": 1,
-                                                "test_files": []}}),
-            ("one fix listed twice", [twice], {
-                "fix_commit_test_lines": {**none, "why": "no listed commit is typed fix; some pull requests do not list all their commits",
-                                          "unknown": 1}}),
-            ("every pull request lists only some commits", [over], {
-                "behavior_preserving_commits": {"total": 0, "editing_existing_tests": 0, "percent": "unknown",
-                                                "why": "no listed commit is typed refactor, style or perf; some pull requests do not "
-                                                       "list all their commits", "unknown": 1, "test_files": []}}),
-            ("no conventional types", [untyped], {
-                "behavior_preserving_commits": {"total": 0, "editing_existing_tests": 0, "percent": "unknown",
-                                                "why": "no commit in the window is typed refactor, style or perf", "unknown": 0,
-                                                "test_files": []},
-                "fix_commit_test_lines": {**none, "why": "no commit in the window is typed fix", "unknown": 0}}),
-            ("a fix that adds only tests", [tests_only], {
-                "fix_commit_test_lines": {"fix_commits": 1, "test_lines": 1, "production_lines": 0, "per_production_line": "unknown",
-                                          "why": "no readable fix commit added a production line", "unknown": 0}}),
+                **preserving(7, 6, 2, 33.3, [("tests/test_core.py", 2), ("src/__tests__/panel.test.tsx", 1)], unlisted=1, unread=1),
+                **fixes(2, 2, 4, 2, 2.0, unlisted=1)}),
+            ("edits counted by the path before them, apart whatever their bytes", [one, two, renames, raw], preserving(11, 11, 6, 54.5, [
+                ("tests/test_core.py", 2), ("src/__tests__/panel.test.tsx", 1), ("tests/\\\\xff.py", 1), ("tests/\\xfe.py", 1),
+                ("tests/\\xff.py", 1), ("tests/test_a.py", 1), ("tests/test_c.py", 1), ("tests/test_main.py", 1), ("tests/test_move.py", 1)])),
+            ("a test named with two suffixes", [native], fixes(1, 1, 4, 1, 4.0)),
+            ("a typed merge", [merge], fixes(1, 0, 0, 0, None, unread=1)),
+            ("a fix the checkout lacks", [lacked_fix], fixes(1, 0, 0, 0, None, unread=1)),
+            ("a fix the checkout lacks beside one it has", [lacked_fix, two], fixes(3, 2, 4, 2, 2.0, unread=1)),
+            ("a pull request git shows in part beside a tests-only fix", [part, tests_only], fixes(3, 1, 1, 0, None, unread=1)),
+            ("a refactor the checkout lacks", [lacked], preserving(1, 0, 0, None, unread=1)),
+            ("one fix listed twice", [twice], fixes(0, 0, 0, 0, None, unlisted=1)),
+            ("every pull request listed in part", [over], preserving(0, 0, 0, None, unlisted=1)),
+            ("no conventional types", [untyped], {**preserving(0, 0, 0, None), **fixes(0, 0, 0, 0, None)}),
+            ("a fix that adds only tests", [tests_only], fixes(1, 1, 1, 0, None)),
         ]
         for name, pulls, expected in rows:
             with self.subTest(name):
                 card = self.card(pulls)
                 self.assertEqual({key: card[key] for key in expected}, expected)
+        with mock.patch(f"{__name__}.changes", wraps=changes) as reader:
+            self.card([one, two])
+        self.assertEqual(sorted(reader.call_args.args[1]),
+                         sorted(self.oid(name) for name in ("split", "move", "perf", "add", "tidy", "fix", "binary")), "git reads typed commits only")
 
     def test_what_is_not_exactly_this_branch_and_window_is_an_error(self):
         """Prediction per row: no number is printed from a list that is cut short, repeats a pull request, holds one of
@@ -673,6 +692,7 @@ class ScorecardTests(unittest.TestCase):
         del missing["baseRefName"]
         unnamed = self.pull(1, 1, [(0, "refactor: a", "HEAD")])
         failing = (sys.executable, "-c", "import sys; sys.stderr.write('not a git repository'); sys.exit(128)")
+        known = {"cat-file": b"f" * 40 + b" commit 1\n", "rev-list": b"f" * 40 + b" " + b"e" * 40 + b"\n"}
         rows = [
             ("cut short", lambda: self.card([one], count=1200), "listed 1 different of 1200"),
             ("repeated across pages", lambda: self.card([one, two], [two], count=3), "listed 2 different of 3"),
@@ -692,15 +712,14 @@ class ScorecardTests(unittest.TestCase):
             ("git fails", lambda: changes(".", ["f" * 40], lambda repo, *args, stdin: git(repo, *args, stdin=stdin, command=failing)),
              "git cat-file --batch-check: not a git repository"),
             ("no git", lambda: git(".", "cat-file", stdin=b"", command=(str(Path(__file__).with_name("no-such-git")),)), "cannot run git"),
-            ("git answers for fewer commits", lambda: changes(".", ["f" * 40], lambda repo, *args, stdin: b""), "cat-file gave an answer"),
-            ("git's changes unreadable", lambda: changes(".", ["f" * 40], lambda repo, *args, stdin: (
-                {"cat-file": b"f" * 40 + b" commit 1\n", "rev-list": b"f" * 40 + b" " + b"e" * 40 + b"\n"}.get(args[0],
-                                                                                              b"f" * 40 + b"\0x\t1\tpath\0"))),
+            ("git answers for fewer commits", lambda: changes(".", ["f" * 40], answering({"cat-file": b""})), "cat-file gave an answer"),
+            ("git's changes unreadable", lambda: changes(".", ["f" * 40], answering({**known, "diff-tree": b"f" * 40 + b"\0x\t1\tpath\0"})),
              "diff-tree gave an answer"),
-            ("git lists another commit's parents", lambda: changes(".", ["f" * 40], lambda repo, *args, stdin: (
-                {"cat-file": b"f" * 40 + b" commit 1\n"}.get(args[0], b"e" * 40 + b"\n"))), "rev-list gave an answer"),
-            ("git shows a commit it was not asked for", lambda: changes(".", ["f" * 40], lambda repo, *args, stdin: (
-                {"cat-file": b"f" * 40 + b" commit 1\n", "rev-list": b"f" * 40 + b" " + b"e" * 40 + b"\n"}.get(args[0], b"e" * 40 + b"\0"))),
+            ("git lists another commit's parents", lambda: changes(".", ["f" * 40], answering({**known, "rev-list": b"e" * 40 + b"\n"})),
+             "rev-list gave an answer"),
+            ("git shows a commit it was not asked for", lambda: changes(".", ["f" * 40], answering({**known, "diff-tree": b"e" * 40 + b"\0"})),
+             "diff-tree gave an answer"),
+            ("git shows a commit twice", lambda: changes(".", ["f" * 40], answering({**known, "diff-tree": (b"f" * 40 + b"\0") * 2})),
              "diff-tree gave an answer"),
         ]
         for name, run, error in rows:
