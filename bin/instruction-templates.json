@@ -145,6 +145,18 @@
         "length": 5417,
         "sha256": "aa18ea233dc64ffd703f8480bf18f16c965a4d10a7d1ed7d78206855494739b7"
       }
+    },
+    {
+      "versions": [
+        "4.3.40"
+      ],
+      "length": 6480,
+      "sha256": "7807f44b25e05c759459ec4420c557688eefa2d8f9863ee83952544d14cd637a",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 6285,
+        "sha256": "5476b4a3b3f8ed40fdfb798c6fd983d6b07bd83bfb0b89eb0ef30afe647faaf3"
+      }
     }
   ],
   "CLAUDE.md": [
@@ -292,6 +304,18 @@
       "body": {
         "length": 5417,
         "sha256": "aa18ea233dc64ffd703f8480bf18f16c965a4d10a7d1ed7d78206855494739b7"
+      }
+    },
+    {
+      "versions": [
+        "4.3.40"
+      ],
+      "length": 6480,
+      "sha256": "7807f44b25e05c759459ec4420c557688eefa2d8f9863ee83952544d14cd637a",
+      "preamble": "# Project Instructions\n\ndevlyn-cli installs the `devlyn-ideate` and `devlyn-engines` skills alongside the principles below, which are non-negotiable on every change \u2014 yours and any sub-agent's.\n\n",
+      "body": {
+        "length": 6285,
+        "sha256": "5476b4a3b3f8ed40fdfb798c6fd983d6b07bd83bfb0b89eb0ef30afe647faaf3"
       }
     }
   ],
@@ -514,6 +538,7 @@
       "9cb7206a9704aa6d67c54dc4150216d107a12f7e3ad20ce060b15e839861bcb2",
       "9d9afeab8026b9bf7074febe07380d8ea7a9ef7168149e72ff8af93c1abee29b",
       "9e074e9e2c4302901a160f0ba121aa348b2a0e1e1313a2079aae289f2746de3e",
+      "9e09a5beee065f561be3c9b07bcb3d9283b4b206df324f6d8a911f2f0012ceb7",
       "9e65019acb60433529160c929b840398fe6e5d72dcfd219cb79e69ba2d3cd5e9",
       "9f105921480a9157deaad98839fee04bb52ae28f72a8efa6ddf78d658ec1b2b3",
       "9f62c5b2a94e8b5e81528ccbdb6f78d147d14882108568b2cb3b7f85212694c0",
@@ -1016,6 +1041,7 @@
       "9d7c271911f980b0f329cfb2d485fd9ab3b357b889ea5b2faa7261f88b831a63",
       "9dcfd026c98eda9dad08214f602187ac47b3388029a8e33d46c20d49a4f8b3a4",
       "9de043ab22d62e6227b220e5d6ef7628f08380ba629c4c72766c2ec5fbc7cd9f",
+      "9e09a5beee065f561be3c9b07bcb3d9283b4b206df324f6d8a911f2f0012ceb7",
       "9e8649d414e65cdeaffab5090601cfbdfc91ba3a78626b66ca8fe85669acb3e7",
       "9f105921480a9157deaad98839fee04bb52ae28f72a8efa6ddf78d658ec1b2b3",
       "9f60ff43c2eb53ef727b06a0958e6636e034ece04fd542f9deb4a94b14871432",
