@@ -4,7 +4,7 @@ Completion belongs to the outer task owner after source acceptance; it does not
 change product verdicts or worker isolation. Direct work edits the current
 checkout, then delivers each completed, verified request with attributable
 changes. Finish the whole request, including steering received before acceptance;
-internal subtasks, messages and conversation end are not delivery boundaries.
+steps within one behavior, messages and conversation end are not delivery boundaries.
 A slice parked under [review-loop.md](review-loop.md) stays out; the independent rest is delivered.
 Honor explicit batching or delivery holds; otherwise deliver completed requests
 without waiting for later requests.
