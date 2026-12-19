@@ -27,13 +27,14 @@ Checks that ran on <head commit>: <commands and results>
 Families and rejections so far (later passes): <the handoff>
 
 First the contract: name each `ours` row the request holds without, and each source that does not show its row.
+Read the enforcing place and its callers, not only the diff.
 Then report each CRITICAL or HIGH finding as one violated invariant:
 - family: one above, or new with a short id
 - invariant: one sentence, and who requires it
 - cases: every failing input or state you find, with its wrong result and what the base gives the same input and state (file:line)
 - where it must hold: the one place that makes every case impossible
 - severity by its worst case, under the Repairs line: CRITICAL for a security hole; HIGH for wrong behavior or results, or lost or corrupted data. A finding without a concrete case is MEDIUM or lower.
-On a later pass, for each family: which case is missing, and which other invariant does its repair endanger? Read the enforcing place and its callers, not only the diff. Settle each rejection and dropped premise: accept its reason, or name the case it gets wrong.
+On a later pass, for each family: which case is missing, and which other invariant does its repair endanger? Settle each rejection and dropped premise: accept its reason, or name the case it gets wrong.
 Propose no patches. End with CLEAN, or the number of CRITICAL and HIGH findings.
 ```
 
