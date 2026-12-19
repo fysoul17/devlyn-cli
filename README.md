@@ -75,7 +75,8 @@ A bare intent is planned and, when your request authorizes the work, added and d
 ### Delivery
 
 Direct work edits your current checkout; run parallel sessions in separate worktrees (for example `claude -w`). Completed, verified direct requests with changes, and
-every drained task, are delivered by project policy from their own linked worktrees. A commit request stays local and a PR request stops at the PR; otherwise accepted tasks default to
+every drained task, are delivered by project policy from their own linked worktrees. Each delivery, like each planned task, carries one behavior that can be
+accepted on its own; independent features, migrations and unrelated refactors go in separate pull requests. A commit request stays local and a PR request stops at the PR; otherwise accepted tasks default to
 scoped commit → push → PR → merge when the repository allows it (otherwise the PR waits for a person; while required
 checks or reviews have not passed it stays pending, and running the printed resume after they pass merges it, or a person
 merges it; with GitHub's Allow auto-merge on, delivery requests the merge, so it lands by itself). After the
