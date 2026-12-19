@@ -289,13 +289,19 @@ def scorecard(repo, since, until, gh=gh):
     }
 
 
-def main(argv=None):
-    runpy.run_path(str(Path(__file__).resolve().with_name("platform-support.py")))["configure_utf8"]()
+def arguments():
+    """The command line, whose --help is this file's whole description."""
     parser = argparse.ArgumentParser(description=__doc__, usage=argparse.SUPPRESS, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--repo", default=".")
     parser.add_argument("--since", type=datetime.date.fromisoformat)
     parser.add_argument("--until", type=datetime.date.fromisoformat)
+    return parser
+
+
+def main(argv=None):
+    runpy.run_path(str(Path(__file__).resolve().with_name("platform-support.py")))["configure_utf8"]()
+    parser = arguments()
     args = parser.parse_args(argv)
     if args.self_test:
         result = unittest.TextTestRunner(verbosity=1).run(
@@ -367,18 +373,15 @@ class ScorecardTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        """Isolates git before its first call, for every git after it until the class's cleanups, the scorecard's own
+        included, then builds the checkout."""
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
-        cls.repo, cls.made = cls.fixture(Path(folder.name), cls.addClassCleanup)
-
-    @classmethod
-    def fixture(cls, home, cleanup):
-        """The one way in: git is isolated under `home` from here until `cleanup` runs, for every git after it, the
-        scorecard's own included; then the checkout is built in home/repo."""
-        patch = isolated_git(home)
+        patch = isolated_git(Path(folder.name))
         patch.start()
-        cleanup(patch.stop)
-        return home / "repo", cls.build(home / "repo")
+        cls.addClassCleanup(patch.stop)
+        cls.repo = Path(folder.name, "repo")
+        cls.made = cls.build(cls.repo)
 
     @classmethod
     def build(cls, root):
@@ -471,8 +474,8 @@ class ScorecardTests(unittest.TestCase):
 
     def test_git_in_the_self_test_never_reaches_the_callers_repository(self):
         """Prediction: with every variable that points git at a repository, work tree, index, object store, settings or
-        attributes naming another repository, the fixture's own way in builds and reads it, git sees only the isolated
-        variables, and that other repository stays byte for byte as it was."""
+        attributes naming another repository, this class's own setup builds the fixture and the scorecard reads it, git
+        sees only the isolated variables, and that other repository stays byte for byte as it was."""
         with tempfile.TemporaryDirectory() as folder:
             sentinel, dot = Path(folder, "sentinel"), Path(folder, "sentinel", ".git")
             sentinel.mkdir()
@@ -492,17 +495,29 @@ class ScorecardTests(unittest.TestCase):
             patch = mock.patch.dict(os.environ, caller)
             patch.start()
             self.addCleanup(patch.stop)
+            fresh = type("Fresh", (ScorecardTests,), {})
             try:
-                repo, made = self.fixture(Path(folder, "home"), self.addCleanup)
-                found = changes(repo, [made["split"][0]])
+                fresh.setUpClass()
+                found = changes(fresh.repo, [fresh.made["split"][0]])
+                seen = {name.upper(): value for name, value in os.environ.items() if name.upper().startswith("GIT_")}
+                homes = os.environ["HOME"], os.environ["XDG_CONFIG_HOME"]
             finally:
+                fresh.doClassCleanups()
                 self.assertEqual(snapshot(), before, "the caller's repository changed")
-            home = Path(folder, "home")
-            self.assertEqual({name.upper(): value for name, value in os.environ.items() if name.upper().startswith("GIT_")}, {
+            home = fresh.repo.parent
+            self.assertEqual(seen, {
                 "GIT_CONFIG_GLOBAL": str(home / "no-config"), "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
                 "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@example", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@example"})
-            self.assertEqual((os.environ["HOME"], os.environ["XDG_CONFIG_HOME"]), (str(home), str(home / ".config")))
-            self.assertEqual(found, {made["split"][0]: [same("src/core.py", 1, 1), same("tests/test_core.py", 1, 1)]})
+            self.assertEqual(homes, (str(home), str(home / ".config")))
+            self.assertEqual(found, {fresh.made["split"][0]: [same("src/core.py", 1, 1), same("tests/test_core.py", 1, 1)]})
+
+    def test_help_says_what_an_edit_of_a_test_is_and_which_path_lists_it(self):
+        text = " ".join(arguments().format_help().split())
+        for sentence in ("A commit edits an existing test when it changes or deletes lines of a file that was a test before the commit; "
+                         "added lines alone are a new test.",
+                         "Test files are listed by the path they had before the edit, so a test renamed in the window appears under "
+                         "each name it was edited under;"):
+            self.assertIn(sentence, text)
 
     def test_the_query_reads_every_field_the_numbers_need_on_every_page(self):
         for part in ("$endCursor: String", "after: $endCursor", "issueCount", "hasNextPage endCursor", "number baseRefName mergedAt",
