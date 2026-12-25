@@ -72,7 +72,7 @@ required while managed obligations exist.
 
 Managed allocations currently start cold; `build_dirs` retains each returned cache
 and publication lease ID. Managed warming is deferred. Standalone allocations keep
-the warming behavior in [task-completion.md](task-completion.md).
+the warming behavior in [task-completion-recovery.md](task-completion-recovery.md).
 
 For managed receipts, use the saved `clean-scratch` resume with `--operation-id <saved ID>`.
 

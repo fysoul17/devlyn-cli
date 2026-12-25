@@ -341,10 +341,23 @@ def on_newest(rows, models):
     return rows
 
 
-def resolve(work, default_engine, *, available=None, models=codex_models, shared=SHARED):
+def builder(executor, host, started=False):
+    """Who builds, in words the asking session acts on: `you`, or the fresh run that builds in its place. A pin that
+    names a model is a fresh run of the host's own engine too: no session judges whether its model is the pinned
+    one. A run that asks with its packet was started to implement, so it is the one that builds; one started
+    without a packet asks the same way as the session that started it, so the words except it. The host's name is
+    compared as typed."""
+    if started or executor["engine"] == host and not any(executor[part] for part in PARTS):
+        return "you"
+    run = ", ".join([f"a fresh {executor['engine']} run", *(f"{part} {executor[part]}" for part in PARTS if executor[part])])
+    return f"{run}, unless you were started to implement: start it as _shared/engine-preflight.md says and edit nothing yourself"
+
+
+def resolve(work, default_engine, *, available=None, models=codex_models, shared=SHARED, started=False):
     """Who builds and who reviews in the checkout at `work`: per role its own pin, else the user's for every project,
     else the invoking CLI and nobody named. An empty list is no list. Status only, never a dispatch decision; no
-    reviewer is chosen that the user did not pin."""
+    reviewer is chosen that the user did not pin. `builder` states who builds as one decision, first in the printed
+    status (its keys are sorted)."""
     project, source = read_config(Path(work) / ".devlyn/engines.json", optional=True, shared=shared)
     user = read_user(shared)
     available = available or (lambda candidate: shutil.which(candidate) is not None)
@@ -394,7 +407,8 @@ def resolve(work, default_engine, *, available=None, models=codex_models, shared
     own = listed(project.get("reviewers", []))
     review_origin, review_with = ("engines.json", own) if own else ("user", listed(user.get("reviewers", [])))
     offered = choices(shared)
-    return {"executor": {"engine": engine, "model": model, "effort": effort, "source": origin, "availability": availability},
+    executor = {"engine": engine, "model": model, "effort": effort, "source": origin, "availability": availability}
+    return {"builder": builder(executor, default_engine, started), "executor": executor,
             "reviewers": own,
             "review_with": on_newest([{**as_named(row), "source": review_origin} for row in review_with], models),
             "stored": {"project": {role: project[role] for role in ROLES if project.get(role)},
@@ -403,9 +417,9 @@ def resolve(work, default_engine, *, available=None, models=codex_models, shared
             "choices": offered, "takes": takes(offered, shared)}
 
 
-def select(work, default_engine, *, available=None, models=codex_models, shared=SHARED):
+def select(work, default_engine, *, available=None, models=codex_models, shared=SHARED, started=False):
     """The executor for dispatch. A pin is a promise: an unavailable pinned engine is never substituted."""
-    result = resolve(work, default_engine, available=available, models=models, shared=shared)
+    result = resolve(work, default_engine, available=available, models=models, shared=shared, started=started)
     executor = result["executor"]
     if executor["source"] == "user":
         executor_name(result["stored"]["user"]["executor"], shared)
@@ -597,6 +611,8 @@ def self_test():
         # has one).
         both = ["model", "effort"]
         assert status == {
+            "builder": "a fresh codex run, unless you were started to implement: start it as "
+                       "_shared/engine-preflight.md says and edit nothing yourself",
             "executor": builds("codex", "engines.json"), "reviewers": [], "review_with": [],
             "stored": {"project": {"executor": "codex"}, "user": {}},
             "inactive": ["pair_judge_priority", "roles"], "input": {"path": str(path.resolve()), "sha256": digest(legacy)},
@@ -1599,7 +1615,7 @@ def main():
         # A drained run works in its task's own worktree, which holds no pin: what applies to it is pinned for the
         # checkout its drain runs in, and the run asks with its packet.
         work = args.workdir if args.packet is None else drain_checkout(args.packet)
-        value = (select if args.select else resolve)(work, args.default_engine)
+        value = (select if args.select else resolve)(work, args.default_engine, started=args.packet is not None)
         engine = named(args.set_executor, "an executor")[0] if args.set_executor else None
         if engine and shutil.which(engine) is None:
             print(f"Pinned {args.set_executor}, which is unavailable here: where this pin applies, dispatch stops with "

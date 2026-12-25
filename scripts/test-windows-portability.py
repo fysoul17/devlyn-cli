@@ -2870,6 +2870,8 @@ fs.rmSync = (file, ...rest) => {{
         # has one).
         both = ['model', 'effort']
         self.assertEqual(status, {
+            'builder': 'a fresh codex run, unless you were started to implement: start it as '
+                       '_shared/engine-preflight.md says and edit nothing yourself',
             'executor': builds('codex', 'engines.json'), 'reviewers': [], 'review_with': [],
             'stored': {'project': {'executor': 'codex'}, 'user': {}},
             'inactive': ['pair_judge_priority', 'roles'],
@@ -3054,6 +3056,63 @@ fs.rmSync = (file, ...rest) => {{
         status = role('--set-reviewers', 'claude/model-x/high', 'codex/model-y/low', 'grok/model-z/max')
         self.assertEqual([(r['engine'], r['model'], r['effort']) for r in status['reviewers']],
                          [('claude', 'model-x', 'high'), ('codex', 'model-y', 'low'), ('grok', 'model-z', 'max')])
+
+    def test_status_states_who_builds_as_its_first_key(self):
+        # `builder` is the decision itself, computed by the helper and printed first: `you`, or the fresh run that
+        # builds instead. A session never derives it from `executor`'s fields. Violating control: a pin that names
+        # the open CLI's own engine with a model is a fresh run, and the same engine alone is not.
+        self.own_home()
+        script = self.package / 'config/skills/_shared/role-config.py'
+        engines = self.project / '.devlyn/engines.json'; engines.parent.mkdir()
+        bins = self.case / 'bin'; bins.mkdir()
+        for name in ('codex', 'claude'):
+            launcher = bins / (name + ('.cmd' if os.name == 'nt' else ''))
+            launcher.write_text('@echo off\r\n' if os.name == 'nt' else '#!/bin/sh\n', encoding='utf-8'); launcher.chmod(0o755)
+        packet = self.case / 'loop' / 'packet.json'; packet.parent.mkdir(); packet.write_text('{}', encoding='utf-8')
+        (packet.parent / 'drain-checkout').write_bytes(str(self.project).encode('utf-8'))
+
+        def role(*args, path=bins, code=0, place=('--workdir', self.project), host='claude'):
+            return run([sys.executable, script, *place, '--default-engine', host, *args],
+                       env=dict(self.env, PATH=str(path)), code=code)
+
+        def fresh(what):
+            return (f'a fresh {what}, unless you were started to implement: start it as _shared/engine-preflight.md says '
+                    'and edit nothing yourself')
+
+        cases = (('no pin', None, (), 'you'),
+                 ('the open CLI alone', b'{"executor":"claude"}', (), 'you'),
+                 ('another engine', b'{"executor":"codex"}', (), fresh('codex run')),
+                 ('a model', None, ('--user', '--set-executor', 'claude/opus'), fresh('claude run, model opus')),
+                 ('a model and an effort', None, ('--user', '--set-executor', 'claude/opus/xhigh'),
+                  fresh('claude run, model opus, effort xhigh')))
+        for label, pin, change, expected in cases:
+            with self.subTest(pin=label):
+                engines.unlink(missing_ok=True)
+                if pin:
+                    engines.write_bytes(pin)
+                if change:
+                    role(*change)
+                for args in ((), ('--select',)):
+                    printed = role(*args).stdout.decode('utf-8')
+                    self.assertTrue(printed.startswith('{"builder": ' + json.dumps(expected) + ', '), printed[:160])
+                # A run that asks with its packet was started to implement: it builds, whatever is pinned.
+                asked = json.loads(role(place=('--packet', packet)).stdout)
+                self.assertEqual((asked['builder'], asked['executor']), ('you', json.loads(printed)['executor']))
+        # An unavailable pin stops selection before any decision is printed; status still names the run to start.
+        role('--user', '--clear-executor'); engines.write_bytes(b'{"executor":"codex"}')
+        refused = role('--select', path=self.case / 'no-binaries', code=1)
+        self.assertTrue(refused.stderr.decode('utf-8').startswith('BLOCKED:codex-unavailable:'), refused.stderr)
+        self.assertEqual(refused.stdout, b'')
+        self.assertEqual(json.loads(role(path=self.case / 'no-binaries').stdout)['builder'], fresh('codex run'))
+        # The open CLI's name is checked only where it is the answer, when nothing is pinned; with a pin it is
+        # compared as typed, so status, selection and a change answer as they did before the key.
+        typed = 'Claude Code'
+        for args in ((), ('--select',), ('--set-reviewers', 'codex')):
+            self.assertEqual(json.loads(role(*args, host=typed).stdout)['builder'], fresh('codex run'))
+        self.assertEqual(json.loads(engines.read_bytes()), {'executor': 'codex', 'reviewers': ['codex']})
+        engines.unlink()
+        self.assertEqual(role(host=typed, code=1).stderr.decode('utf-8').strip(),
+                         'BLOCKED:invalid-engine-config: engine must be a nonempty identifier')
 
     def test_the_users_own_pins_fill_what_a_checkout_does_not_pin(self):
         # The user's own file under the home folder holds who builds and who reviews in every project; per role a
