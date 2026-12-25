@@ -1,56 +1,26 @@
 # Outer-owner task completion
 
-Completion belongs to the outer task owner after source acceptance; it does not
-change product verdicts or worker isolation. Direct work edits the current
-checkout, then delivers each completed, verified request with attributable
-changes. Finish the whole request, including steering received before acceptance;
-steps within one behavior, messages and conversation end are not delivery boundaries.
-A slice parked under [review-loop.md](review-loop.md) stays out; the independent rest is delivered.
-Honor explicit batching or delivery holds; otherwise deliver completed requests
-without waiting for later requests.
+In order: 1 allocate; 2 copy, commit, check; 3 complete; 4 bring the result into the original checkout; 5 report. The work is not finished before the user's checkout has it, or the report says why not.
 
-Without a delivery instruction, use project policy below, default `auto`. A bare
-commit request uses `--local-only`, a PR request `--mode pr`, and a merge request
-`--mode auto`. Local-only/no-push restrictions prevent publication; no-commit or
-just-edit instructions skip delivery. Existing session-wide restrictions remain
-in force until changed. Read-only work, unchanged work and incidental generated
-files do not trigger delivery.
+Direct work edits the current checkout, then delivers each completed, verified request with attributable changes. Finish the whole request, including steering received before acceptance; steps within one behavior, messages and conversation end are not delivery boundaries. Honor explicit batching or delivery holds; otherwise deliver completed requests without waiting for later requests.
 
-Product file limits cover task edits, not delivery bookkeeping (worktree,
-branch, receipt, uncommitted `.devlyn/` files); delivery restrictions still apply.
+Without a delivery instruction, use project policy below, default `auto`. A bare commit request uses `--local-only`, a PR request `--mode pr`, and a merge request `--mode auto`. Local-only/no-push restrictions prevent publication; no-commit or just-edit instructions skip delivery. Existing session-wide restrictions remain in force until changed. Read-only work, unchanged work and incidental generated files do not trigger delivery.
 
-When delivery is implicit and no GitHub origin is configured, use the existing
-local-only route and report `LOCAL_ONLY`, the commit and why no PR/merge occurred.
-An explicit PR/merge request remains blocked. Authentication, network and
-configuration failures are not grounds for this fallback.
+Product file limits cover task edits, not delivery bookkeeping (worktree, branch, receipt, uncommitted `.devlyn/` files); delivery restrictions still apply.
+
+Read [task-completion-recovery.md](task-completion-recovery.md) ("recovery" below) first when the work is tied to an existing pull request, receipt or task worktree (a correction, a follow-up, a resume, a reuse), on native Windows, and when an operation needs approval you cannot get.
+
+Work is standalone when `~/.devlyn/storage-client.json` and its recovery marker `~/.devlyn/storage-client-recovery` are both absent and the receipt in hand is not a managed one; otherwise read [managed-storage.md](managed-storage.md) first.
 
 ## Concurrent writers
 
-When other sessions or agents are known to write this checkout (the user says
-so, or you see them), allocate a worktree below before editing. Changes present
-at the start are the user's work in progress: preserve them, and continue unless
-their ownership or the task's dependence on them is unclear. Re-read a file
-before overwriting it, and check `git status` and the diff at verification and
-commit points. On changes you cannot explain, stop writing to the shared
-checkout, leave them as they are and isolate, moving only your own edits. When
-the task's context cannot be rebuilt in a worktree, continuing is not yours to
-decide: ask, or with no one to ask leave the checkout and report the task blocked.
-Isolation changes the work location, not delivery scope. Allocate for the
-resolved delivery policy and reuse that worktree when suitable. A local receipt remains local; later
-publication requires a fresh publication allocation, candidate and acceptance.
+When other sessions or agents are known to write this checkout (the user says so, or you see them), allocate a worktree below before editing. Read recovery first, also on changes you cannot explain. Isolation changes the work location, not delivery scope. Allocate for the resolved delivery policy and reuse that worktree when suitable. A local receipt remains local; later publication requires a fresh publication allocation, candidate and acceptance.
 
-## Allocate for delivery or isolation
+## 1. Allocate
 
-Use the caller's DEVLYN_SHARED_DIR. When this reference is opened
-directly, bind it to this reference's reader-supplied containing
-directory, resolving directory symlinks first. Missing source identity is
-BLOCKED:skill-source-unresolved; a missing task-complete.py is
-BLOCKED:shared-dir-unresolved. Never select another installation.
+Use the caller's DEVLYN_SHARED_DIR. When this reference is opened directly, bind it to this reference's reader-supplied containing directory, resolving directory symlinks first. If the helper or its source cannot be found, read recovery.
 
-For direct delivery, run the bound task-complete.py after completing the request's
-edits, before committing the delivery candidate. Allocate before
-editing when concurrency requires isolation; if isolation is unavailable, do
-not write to the shared checkout.
+For direct delivery, run the bound task-complete.py after completing the request's edits, before committing the delivery candidate.
 
 ```sh
 python3 "$DEVLYN_SHARED_DIR/task-complete.py" allocate --repo . \
@@ -59,135 +29,33 @@ python3 "$DEVLYN_SHARED_DIR/task-complete.py" allocate --repo . \
   --remote origin
 ```
 
-The repository comes from the remote's GitHub URL and the base from the repository's default branch; passing either flag checks it instead.
-A non-default base is refused at allocation.
-Every delivery allocation owns a linked worktree; `--worktree` is required and
-must name an absent path.
-Remote allocation first cleans earlier merged deliveries, then allocation refuses with `BLOCKED:disk`
-without creating a receipt, branch or worktree when that filesystem has less than max(10 GiB, 2%) free; free space and allocate again.
-A publication allocation normally starts at the exact fetched remote base,
-independent of the anchor's branch or dirty state, and leaves the anchor's
-HEAD, index and files untouched. For a commit request, local-only work or
-isolation without publication, use `--local-base` with the exact current HEAD
-and omit `--repository`/`--remote`. Nothing is fetched or pushed; complete with
-`--local-only` only when committing is allowed.
+The repository comes from the remote's GitHub URL and the base from the repository's default branch; passing either flag checks it instead. Every delivery allocation owns a linked worktree; `--worktree` is required and must name an absent path. A publication allocation normally starts at the exact fetched remote base, independent of the anchor's branch or dirty state, and leaves the anchor's HEAD, index and files untouched. For a commit request, local-only work or isolation without publication, use `--local-base` with the exact current HEAD and omit `--repository`/`--remote`. Nothing is fetched or pushed; complete with `--local-only` only when committing is allowed.
 
-After local completion or confirmed PR merge, reconcile the original checkout
-only when its branch and changes remain understood and can be preserved.
-After remote delivery, fetch first. If the branch can fast-forward to the
-delivered result, recheck the copied edits' current ownership and contents,
-then remove them: `git restore --source=HEAD --staged --worktree -- <paths>`
-for tracked paths holding only your edits, and delete copied untracked files.
-Then run `python3 "$DEVLYN_SHARED_DIR/bring-in.py" --repo . --branch <checked-out branch> --target <task branch> --ff-only`
-for local delivery, or the same command with `--target <remote>/<base>` on the base branch after remote delivery;
-a drain's `Bring into` command is its own. Once a local delivery is reconciled,
-remove its worktree and task branch (`git worktree remove <worktree>`,
-`git branch -d <task branch>`). Do not switch branches, create a reconciliation
-merge commit, or discard WIP or ignored files to force this step. If reconciliation is unsafe,
-retain and report the edits, delivered result and remaining bring-in action.
+When delivery is implicit and no GitHub origin is configured, use the existing local-only route and report `LOCAL_ONLY`, the commit and why no PR/merge occurred. An explicit PR/merge request remains blocked. Authentication, network and configuration failures are not grounds for this fallback.
 
-Save the returned receipt path under the common Gitdir. `reconciled` reports earlier accepted,
-PR-delivered tasks whose merged resources were cleaned or retained; it is
-informational, so never resume or release a receipt you do not own. Existing
-branches/trees cannot be adopted, even when their names look generated. Nor
-can an interrupted standalone receipt that never reached `allocation: owned`:
-remove its worktree and branch if present, delete its receipt directory, then allocate again.
-Unreceipted tasks remain owner-managed.
+Save the returned receipt path under the common Gitdir. `reconciled` reports earlier accepted, PR-delivered tasks whose merged resources were cleaned or retained; it is informational, so never resume or release a receipt you do not own. On any answer but `ALLOCATED`, read recovery.
 
-Work is standalone when `~/.devlyn/storage-client.json` and its recovery marker `~/.devlyn/storage-client-recovery` are both absent and the receipt in hand is not a managed one; otherwise read [managed-storage.md](managed-storage.md) first.
+## 2. Copy, commit, check
 
-Copy attributable task edits into the allocated worktree as a patch, never a
-stash. Establish attribution from the pre-edit contents and starting Git state,
-including staged, unstaged and untracked work. A path-scoped
-`git diff --binary HEAD` (after `git add -N` for new files), applied with
-`git -C <worktree> apply --3way`, is suitable only when every included change
-belongs to this task and its prerequisites exist in the candidate baseline. Otherwise construct the task-only
-delta; if attribution or independence from unshipped work is unclear, preserve
-the checkout and report delivery blocked.
+Copy attributable task edits into the allocated worktree as a patch, never a stash. Establish attribution from the pre-edit contents and starting Git state, including staged, unstaged and untracked work. A path-scoped `git diff --binary HEAD` (after `git add -N` for new files), applied with `git -C <worktree> apply --3way`, is suitable only when every included change belongs to this task and its prerequisites exist in the candidate baseline. Otherwise construct the task-only delta; if attribution or independence from unshipped work is unclear, preserve the checkout and report delivery blocked.
 
-Reuse prior
-check evidence only when the checked source and relevant execution inputs are
-unchanged; changed bases, conflict resolutions or other relevant differences
-require the affected checks again.
+Keep the original edits through pending or failed delivery; only reconciliation removes them. Preserve all other work and report anything left behind.
 
-Keep the original edits through pending or failed delivery; only reconciliation
-removes them. Preserve all other work and report anything left behind.
+In the allocated worktree, stage and commit only the task's changes: that one commit on its base is the candidate. Run its decisive checks on it; a change the session rules send to review is then reviewed and repaired as [review-loop.md](review-loop.md) says, so delivery never pushes what a review turned down.
 
-Build in the task worktree's own default build directory, never in one
-another checkout builds in, even one build at a time: tools such as Cargo take
-one checkout's outputs as fresh for the other. When the shared repository-local
-Git config `devlyn.warmBuildDirs` is true, or it is unset and the Cargo workspace's
-Cargo.toml sets `[workspace.metadata.devlyn] warm-build-dirs = true`,
-allocation seeds that directory from a built checkout of the repository, so
-the first build does not rebuild every dependency; `build_dirs` in its result
-and receipt says what it did, and a skip means an ordinary cold build. Seeding
-keeps dependency outputs that may hold the other checkout's paths, and those
-follow that checkout's later rebuilds. `warm-build-dirs.py <worktree>` does the same for a
-worktree made without allocation. A warmed directory leaves with the worktree
-after merge, so a pending, failed or local-only task keeps it.
+Read recovery before reusing earlier check results, changing where or how the worktree builds, or writing caches and other disposable files, and when a slice is parked.
 
-Allocation also returns a receipt-owned `scratch` directory for other
-disposable build files, such as writable tool caches. Keep source checkouts,
-Git data, lockfiles, reports and restart evidence outside scratch.
-Direct work keeps its temporary files (logs, downloads, review outputs and build trees) outside the checkout: use scratch when allocated, otherwise the system temporary directory, and never create new top-level `.devlyn/<name>` folders for them.
-Do not preserve temporary build trees by copying them into evidence custody.
-Prefer `TemporaryDirectory`/`finally` for short-lived test fixtures.
-
-After waiting for task writers, `complete --writers-stopped` empties this
-scratch on delivery returns, including local-only and pending-PR routes. To
-release build caches when parking or after a failed run, use:
-
-```sh
-python3 "$DEVLYN_SHARED_DIR/task-complete.py" clean-scratch \
-  --receipt '<returned receipt.json>' --writers-stopped
-```
-
-A refused cleanup does not block source
-delivery; it stays visible in the handoff with its receipt and retry command
-(`CLEANUP_PENDING` after delivered source). No task is described as cleaned
-while owned disposable files remain. On resumption, finish any pending scratch
-cleanup before allocating more temporary storage; the next allocation also
-retries it for completed deliveries with released writers. Rebuild from retained
-inputs when needed; cleanup is not an instruction to restart parked work.
-
-## Accept a scoped commit
-
-In the allocated worktree, stage and commit only the task's changes: that one
-commit on its base is the candidate. Run its decisive checks on it, then review it
-([review-loop.md](review-loop.md)). A repair amends the task's own commit, never its base (a
-drained task's `inputs_sha`); where there is no commit of its own yet, the repair is the first.
-So delivery never pushes what a review turned down. Run the checks on the repair again, and
-review it when review-loop.md calls for another pass.
-The helper never stages product files. Write a
-root acceptance file in the task worktree (`.devlyn/acceptance.json`):
+The helper never stages product files. Write a root acceptance file in the task worktree (`.devlyn/acceptance.json`):
 
 ```json
 {"kind":"direct","task":"<task identity>","source_sha":"<full commit>","checks":[{"command":"<actual check>","evidence":".devlyn/checks.log"}]}
 ```
 
-The owner accepts these checks; the helper preserves evidence bytes and does
-not independently prove the assertions. Acceptance binds exact source and
-evidence before publication. Direct `complete` binds acceptance itself; no
-separate `accept` call is needed.
+The owner accepts these checks; the helper preserves evidence bytes and does not independently prove the assertions. Acceptance binds exact source and evidence before publication. Direct `complete` binds acceptance itself; no separate `accept` call is needed.
 
-Changed accepted source or evidence requires a new accepted task, never implicit
-descendant approval. Resume an existing receipt only for its unchanged candidate.
-After merge, implement follow-ups from the updated base. An additive follow-up
-depending on an open PR waits for that predecessor to merge.
+## 3. Complete
 
-If a correction invalidates an open candidate, run `complete --mode pr` against
-its unchanged receipt, with its task tree clean, to cancel owned auto-merge, then
-reobserve the PR. If it
-remains open, close it as superseded and retain its receipt and custody; do not
-resume its delivery. Allocate a replacement from the current remote base,
-include only the still-needed task changes and correction, and verify and
-accept it anew. If the predecessor has merged, make a new follow-up instead.
-
-## Deliver and resume
-
-Wait for your children, stop your dev servers and task writers, then leave the
-task tree. Make the FIRST completion call from outside it with the installed
-helper and `--writers-stopped`; this releases the tree for cleanup after merge:
+Wait for your children, stop your dev servers and task writers, then leave the task tree. Make the FIRST completion call from outside it with the installed helper and `--writers-stopped`; this releases the tree for cleanup after merge:
 
 ```sh
 python3 "$DEVLYN_SHARED_DIR/task-complete.py" complete \
@@ -195,66 +63,18 @@ python3 "$DEVLYN_SHARED_DIR/task-complete.py" complete \
   --acceptance '<task worktree>/.devlyn/acceptance.json' --writers-stopped
 ```
 
-Project policy is `git config --local devlyn.completionMode auto|pr`; absent means
-`auto`. Invalid local values fail before external effects, even with an override.
-Use `complete --mode auto|pr` for one task, or `--local-only`/`--no-push` to honor
-the user's delivery restriction. These per-task choices persist in the receipt; `--local-only` is refused once the task ref is pushed or delivery is `COMPLETE`.
+Project policy is `git config --local devlyn.completionMode auto|pr`; absent means `auto`. Use `complete --mode auto|pr` for one task, or `--local-only`/`--no-push` to honor the user's delivery restriction.
 
-With no matching PR and the accepted commit already on the fetched base, either
-publication mode pushes no task commit and opens no PR. Delivery is `COMPLETE` with no `pr`; cleanup and retention work as for a merged delivery.
+`pr` pushes the exact accepted task ref and creates/reuses its exact repository, head and base PR. While OPEN, it cancels owned auto-merge, reports `PR` with its URL and retains the checkout. Once MERGED by any method, either mode cleans released resources in that call, on resume or at the next allocation. Default `auto` also merges the accepted commit. Command success alone never proves merge.
 
-`pr` pushes the exact accepted task ref and creates/reuses its exact repository,
-head and base PR. While OPEN, it cancels owned auto-merge, reports `PR` with its URL
-and retains the checkout. Once MERGED by any method, either mode cleans released
-resources in that call, on resume or at the next allocation. Default `auto` also
-merges the accepted commit. Merge policy remains authoritative: no admin bypass, strategy
-fallback or repository setting changes. When the repository disallows merge
-commits or refuses the merge, delivery reports `PR` with `merge_refused` and
-the PR waits for a person. Command success alone never proves merge.
+Read recovery when the answer is anything but `COMPLETE`, `LOCAL_ONLY` or `PR`, is `COMPLETE` without a PR or names `merge_refused`; when cleanup is refused; after a failed run.
 
-`PENDING` retains the workspace; its receipt-based resume command merges once
-required checks or reviews pass, or a person merges it.
-`BLOCKED` names the cause and retry action; repair that condition before retrying.
-Resume reobserves Git/PR state under a per-receipt lock, reuses the original
-acceptance and performs only missing eligible effects.
+## 4. Bring the result into the original checkout
 
-Verification and delivery obey the session's actual permissions. When an
-operation needs unavailable approval, finish permitted work, preserve the edits
-and evidence, and report that operation and its retry action. Before allocation,
-identify the original checkout and outstanding operation; after allocation,
-include the receipt-based resume command. Headless execution neither waives
-permissions nor silently changes delivery policy.
+After local completion or confirmed PR merge, reconcile the original checkout only when its branch and changes remain understood and can be preserved. After remote delivery, fetch first. If the branch can fast-forward to the delivered result, recheck the copied edits' current ownership and contents, then remove them: `git restore --source=HEAD --staged --worktree -- <paths>` for tracked paths holding only your edits, and delete copied untracked files. Then run `python3 "$DEVLYN_SHARED_DIR/bring-in.py" --repo . --branch <checked-out branch> --target <task branch> --ff-only` for local delivery, or the same command with `--target <remote>/<base>` on the base branch after remote delivery; a drain's `Bring into` command is its own. Once a local delivery is reconciled, remove its worktree and task branch (`git worktree remove <worktree>`, `git branch -d <task branch>`). Do not switch branches, create a reconciliation merge commit, or discard WIP or ignored files to force this step. If reconciliation is unsafe, retain and report the edits, delivered result and remaining bring-in action.
 
-Report verification, delivery and checkout reconciliation separately. A delivery
-error does not rewrite an accepted product result; unperformed verification
-must never be reported as accepted.
+## 5. Report
+
+Report verification, delivery and checkout reconciliation separately. A delivery error does not rewrite an accepted product result; unperformed verification must never be reported as accepted.
 
 When a pin chose who implemented or who reviewed, the report says so in one line: the names, for each pinned reviewer the exact model it ran on, and for one that could not start, why.
-
-## Yield and retain recoverability
-
-Cleanup requires actual matching MERGED evidence or, with no PR, the accepted commit on the fetched base; linked-tree removal also
-requires the owner's recorded release. OS observation supplements it; neither the receipt
-nor a scan guarantees exclusion of future writers. Processes with cwd or open
-files inside the tree, inaccessible process state (on Linux, other users'
-processes unless run as root), caller cwd inside the tree, dirty/untracked files,
-a nested repository or worktree, or changed refs/Gitdir/registration retain
-affected resources. Use `git worktree lock` to keep a tree.
-A VM that shared the tree (Docker Desktop after a bind mount) can keep files open
-until it restarts; the helper names it when identifiable and retries cleanup on
-the next allocation or resume after the restart.
-On native Windows, a tree a program has a file open in, or runs in, is kept until that program lets go; one a program only watches may be removed. A managed tree instead waits for removal by hand, as its reason says; scratch that holds files is retained. Do not kill unknown processes or force worktree removal to make completion pass.
-
-The receipt directory holds byte-verified `custody/`, `manifest.json` and a guarded
-`refs/devlyn/completed/<id>` recovery ref. Check evidence is copied there
-before publication; removal rechecks it, the recovery ref and the merge or accepted commit on base.
-Ignored build output and other ignored files are disposable under native
-non-force worktree removal. The tree's `.devlyn/` files are byte/mode-verified
-and preserved as `<receipt dir>/records/.devlyn`; changes after an earlier copy
-are preserved beside it as `records.<digest>/.devlyn`, never rewriting earlier copies.
-Non-regular files or symlinks there, partial/corrupt custody, an unreadable
-earlier copy or a mismatched `records.<digest>` copy retain the tree for repair.
-
-A changed remote branch is
-retained. Retry uses the external receipt/evidence after removal. Recovery
-refs/evidence have no automatic expiry.

@@ -10,7 +10,7 @@ $ARGUMENTS
 </ideate_args>
 
 <harness_principles>
-`_shared/runtime-principles.md`, mirrored in the installed instruction block (read the file only when no block is loaded), binds package content as well as the conversation: a requirement "for future flexibility" violates Subtractive-first, and acceptance that permits a silent fallback violates No-workaround. Flag these while planning, not after execution.
+`_shared/runtime-principles.md`, mirrored in the installed instruction block (read the file only when no block is loaded), binds package content as well as the conversation: each task is one delivery, one independently acceptable behavior with the invariants it needs; a requirement "for future flexibility" is a feature nobody asked for, and acceptance that permits a silent fallback hides an error. Flag these while planning, not after execution.
 </harness_principles>
 
 <runtime_paths>
