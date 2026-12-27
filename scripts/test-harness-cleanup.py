@@ -250,6 +250,18 @@ for (const [completed, delivery] of [
                     "CODEX_HOME": str(self.home / ".codex"), "PYTHONDONTWRITEBYTECODE": "1"}
         self.snapshots = self.root / "tmp"
         self.snapshots.mkdir()
+        # The delivery helper refuses below its free-space floor; the machine's own reading is not under test here.
+        python = self.root / "python"
+        python.mkdir()
+        (python / "sitecustomize.py").write_text(
+            "import importlib.machinery, importlib.util, pathlib, sys\n"
+            "spec = importlib.machinery.PathFinder.find_spec('sitecustomize', [p for p in sys.path if pathlib.Path(p or '.').resolve() != pathlib.Path(__file__).resolve().parent])\n"
+            "if spec is not None and spec.loader is not None:\n"
+            "    spec.loader.exec_module(importlib.util.module_from_spec(spec))\n"
+            "import shutil\nfrom types import SimpleNamespace\n"
+            "shutil.disk_usage = lambda path: SimpleNamespace(total=100 * 1024**3, free=100 * 1024**3)\n",
+            encoding="utf-8")
+        self.env["PYTHONPATH"] = str(python) + os.pathsep + self.env.get("PYTHONPATH", "")
         self.env["TMPDIR"] = str(self.snapshots)
         self.env["TMP"] = str(self.snapshots)
         self.env["TEMP"] = str(self.snapshots)
