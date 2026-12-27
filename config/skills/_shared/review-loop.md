@@ -58,9 +58,7 @@ A repair needs the checks again, and another pass only when it answers a CRITICA
 
 ## Repair brief
 
-Put the review prompt's "Who requires a limit" and "Repairs" lines in every repair brief, word for word. Decide every finding before any repair, by the Repairs line and the user's own words. Repair only what stays CRITICAL or HIGH: each is one violated invariant, enforced at its one place for every case, with one test, or rejected with its reason. A note below HIGH changes nothing; it goes in the report. No repair may reject input the request allows or drop behavior it asks for.
-
-Consolidate the findings by invariant. A recorded family that fails again counts for itself, whoever broke it; a new defect goes to the family whose repair caused it. A family's rung is the number of passes it has failed:
+Put the review prompt's "Who requires a limit" and "Repairs" lines in every repair brief, word for word. Consolidate the findings by invariant. A recorded family that fails again counts for itself, whoever broke it; a new defect goes to the family whose repair caused it. A family's rung is the number of passes it has failed:
 
 | Rung | Repair |
 |---|---|
