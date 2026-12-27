@@ -260,7 +260,7 @@ def read_user(shared=SHARED):
 
 
 FAMILY = re.compile(r"[A-Za-z]+")
-# An app waits 20 seconds for the whole status, and ending a Codex that hangs can take 6 more.
+# An app waits 20 seconds for the whole status, and ending a Codex that hangs can take 8 more.
 REFRESH_SECONDS = 10
 
 
