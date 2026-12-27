@@ -898,7 +898,8 @@ class AcceptanceTests(unittest.TestCase):
     def test_teardown_ends_once_the_group_is_gone_and_raises_only_for_a_leader_it_cannot_signal(self):
         """C5 review. Prediction, with killpg and the clock mocked: a group gone after SIGTERM and two probes ends
         teardown at once, with no SIGKILL and none of the grace used; EPERM while the leader is alive (a leader this
-        process may not signal) is raised; EPERM once the leader has exited leaves nothing to signal, so teardown ends
+        process may not signal) is raised; EPERM once the leader has exited, or exits while it is waited for (macOS
+        answers EPERM for a leader that is exiting and cannot be reaped yet), leaves nothing to signal, so teardown ends
         after one SIGTERM; a group that still answers signal 0 after SIGTERM's grace and SIGKILL (dead but unreaped, or
         not signallable) gets about one more second, then teardown returns. Before: every EPERM read as gone, followed
         by an unbounded wait for the leader, and teardown always slept the full grace (first C5 commit); then (review 1)
@@ -913,16 +914,20 @@ class AcceptanceTests(unittest.TestCase):
         class Leader:
             pid = 4242  # killpg is mocked: nothing is signalled.
 
-            def __init__(self, code):
-                self.code = code
+            def __init__(self, code, leaves=False):
+                self.code, self.leaves = code, leaves
 
             def poll(self):
                 return self.code
 
-            def wait(self, timeout=None):  # The first C5 teardown waited for the leader.
+            def wait(self, timeout=None):
+                if self.leaves:
+                    self.code = -signal.SIGTERM
+                if self.code is None:
+                    raise subprocess.TimeoutExpired("leader", timeout)
                 return self.code
 
-        def teardown(refusal, code, answers=0):  # The group answers `answers` signals, then killpg raises `refusal`, if any.
+        def teardown(refusal, code, answers=0, leaves=False):  # The group answers `answers` signals, then killpg raises `refusal`, if any.
             def killpg(pgid, sig):
                 sent.append(sig)
                 if refusal and len(sent) > answers:
@@ -930,15 +935,16 @@ class AcceptanceTests(unittest.TestCase):
             sent.clear()
             fake = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
             with mock.patch.object(os, "killpg", killpg), mock.patch.dict(scope, time=fake):
-                scope["terminate_tree"](Leader(code))
+                scope["terminate_tree"](Leader(code, leaves))
         teardown(ProcessLookupError(errno.ESRCH, "No such process"), 0, answers=3)
         self.assertLess(clock[0], 0.1)
         self.assertEqual(sent, [signal.SIGTERM, 0, 0, 0])
         refused = PermissionError(errno.EPERM, "Operation not permitted")
         with self.assertRaises(PermissionError):
             teardown(refused, None)
-        teardown(refused, 0)
-        self.assertEqual(sent, [signal.SIGTERM])
+        for code, leaves in ((0, False), (None, True)):
+            teardown(refused, code, leaves=leaves)
+            self.assertEqual(sent, [signal.SIGTERM])
         start = clock[0]
         teardown(None, 0)
         self.assertEqual((sent[0], sent.count(signal.SIGKILL), set(sent)), (signal.SIGTERM, 1, {signal.SIGTERM, 0, signal.SIGKILL}))

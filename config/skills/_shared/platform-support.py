@@ -464,9 +464,12 @@ def _signal_group(child, sig):
         os.killpg(child.pid, sig)
     except ProcessLookupError:
         return False
-    except PermissionError:  # EPERM: no member this process may signal; with the leader alive the run cannot be ended.
-        if child.poll() is None:
-            raise
+    except PermissionError as refusal:  # EPERM: no member this process may signal.
+        # macOS also answers it for a leader that is exiting and cannot be reaped yet; one that stays cannot be ended.
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise refusal from None
         return False
     return True
 
