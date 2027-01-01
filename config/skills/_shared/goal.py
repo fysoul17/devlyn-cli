@@ -61,16 +61,29 @@ FORM = {
 
 
 class GoalError(Exception):
-    """A refusal: one line, its reason and the next command."""
+    """A refusal: one line, its reason and the next command. "why" is that reason in one word, where an app has words of its own."""
+    why = None
+
+
+def failures():
+    """What can go wrong on the way and is said, not thrown."""
+    return GoalError, OSError, ValueError, completion()["CompletionError"]
+
+
+def reason(exc):
+    return f"{exc}: the record is in the project's Git directory; a sandboxed session runs goal.py outside its sandbox" \
+        if isinstance(exc, PermissionError) else str(exc)
 
 
 class Alone(GoalError):
     """There is nothing to divide: the session builds the request itself."""
 
 
-def need(condition, message):
+def need(condition, message, why=None):
     if not condition:
-        raise GoalError(message)
+        error = GoalError(message)
+        error.why = why
+        raise error
 
 
 @functools.lru_cache(maxsize=None)
@@ -265,7 +278,7 @@ def entries(common):
 class Goal:
     def __init__(self, common, name):
         self.common, self.id, self.home = Path(common), name, Path(common) / "devlyn-goals" / name
-        self.plan, self.log, self.parts = None, [], []
+        self.plan, self.log, self.parts, self.wrote = None, [], [], False
 
     def read(self):
         """The record as it stands. It needs no lock: the plan is replaced whole, and a last line without its end was cut off
@@ -292,7 +305,7 @@ class Goal:
         """Append one fact, on disk before anything acts on it. What a crash cut off goes first, or the new line would be
         glued to it."""
         fact = {"at": now(), "event": event, **facts}
-        path = self.home / "log.jsonl"
+        path, self.wrote = self.home / "log.jsonl", True
         path.touch()
         with path.open("r+b") as stream:
             whole = stream.read()
@@ -304,7 +317,7 @@ class Goal:
         return self.log[-1]
 
     def write(self):
-        self.plan["rev"] = self.plan.get("rev", 0) + 1
+        self.plan["rev"], self.wrote = self.plan.get("rev", 0) + 1, True
         save(self.home / "goal.json", self.plan)
         self.read()
 
@@ -315,7 +328,7 @@ class Goal:
 
     def part(self, name):
         found = next((part for part in self.parts if part.id == name), None)
-        need(found, f"goal {self.id} has no part {name}; its parts: {', '.join(part.id for part in self.parts)}")
+        need(found, f"goal {self.id} has no part {name}; its parts: {', '.join(part.id for part in self.parts)}", "unknown")
         return found
 
     def last(self, event):
@@ -709,7 +722,7 @@ def builder(work, engine):
     roles = shared("role-config")
     row = roles["resolve"](work, engine, models=dict)["executor"]
     if row["source"] == "default" and row["engine"] not in LAUNCH:
-        raise Alone(f"{engine} cannot be started for parts, only {' and '.join(LAUNCH)}")
+        raise Alone(f"{engine} cannot be started for parts, only {', '.join(LAUNCH)}")
     row = roles["select"](work, engine, models=dict)["executor"]
     need(row["availability"] != "CLI-unavailable", f"{row['engine']} is not on PATH, so no part can be started")
     return row
@@ -1154,39 +1167,77 @@ def codex_line(goal, spot, row, prompt, talk, last):
             *(["resume", talk] if talk else []), prompt], talk
 
 
-# Each as its adapter's Invocation says, with the conversation's id: Claude takes one, Codex names its own when it begins.
-LAUNCH = {"claude": claude_line, "codex": codex_line}
+def grok_line(goal, spot, row, prompt, talk, last):
+    named = talk or str(uuid.uuid4())
+    return [sys.executable, str(SHARED / "unattended-tools.py"), "grok", "-p", prompt, "--always-approve", "--no-memory",
+            "--output-format", "streaming-json", "-r" if talk else "--session-id", named,
+            *(["-m", row["model"]] if row["model"] else []), *(["--reasoning-effort", row["effort"]] if row["effort"] else [])], named
+
+
+def antigravity_line(goal, spot, row, prompt, talk, last):
+    return [sys.executable, str(SHARED / "unattended-tools.py"), "agy", "-p", prompt, "--output-format", "stream-json",
+            "--dangerously-skip-permissions", "--add-dir", str(goal.common),
+            *(["--model", row["model"]] if row["model"] else []), *(["--effort", row["effort"]] if row["effort"] else []),
+            *(["--conversation", talk] if talk else [])], talk
+
+
+# Each as its adapter's Invocation says, with the conversation's id: Claude and Grok take one, the others name their own when they begin.
+LAUNCH = {"claude": claude_line, "codex": codex_line, "grok": grok_line, "antigravity": antigravity_line}
+# The variable that says in which folder an engine keeps its login and its conversations, and how a run writes down that it was not set.
+# Antigravity has one place for all.
+DEFAULT = "default"
+HOMES = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "grok": "GROK_HOME"}
 
 
 def printed(path):
     """The JSON lines an engine printed."""
     with contextlib.suppress(OSError):
         for row in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            with contextlib.suppress(ValueError):
-                if isinstance(value := json.loads(row), dict):
-                    yield value
+            yield from parsed(row)
+
+
+def parsed(row):
+    with contextlib.suppress(ValueError):
+        if isinstance(value := json.loads(row), dict):
+            yield value
 
 
 def acted(value):
     """Whether a printed line is the model's own turn. A line of the start, or the service's refusal, takes no words."""
     if value.get("type") == "assistant":
         return value.get("message", {}).get("model") != "<synthetic>" and not value.get("error")
+    if value.get("event") == "step_update":  # Antigravity; a step that only began may still meet a refusal.
+        step = value.get("step_update") or {}
+        return step.get("step_type") == "tool" or step.get("step_type") == "agent_response" and bool(step.get("usage") or step.get("text_delta"))
+    if value.get("type") in ("thought", "text", "tool_call"):  # Grok.
+        return True
     return str(value.get("type")).startswith("item.") and value.get("item", {}).get("type") != "error"
 
 
-def limited(rows, final):
-    """Whether the engine's own last output says that the account's usage limit ended the run: Codex in its words, Claude by a 429
-    after a window that was refused."""
-    if final.get("type") == "turn.failed":
-        return str((final.get("error") or {}).get("message")).startswith("You've hit your usage limit.")
+def ending(out, err, last):
+    """The last thing an engine said, and whether its account's usage limit ended the run, by the engine's own error alone: Claude's
+    429 after a window that was refused, the words of Codex and Grok, and Antigravity's of a quota that is reached, not of a busy moment."""
+    rows, errors = [*printed(out)], err.read_text(encoding="utf-8", errors="replace").strip()
+    final = next((row for row in reversed(rows) if row.get("type") in ("result", "turn.failed", "error") or row.get("event") == "result"), {})
+    final = final.get("result") or {} if final.get("event") == "result" else final
+    error = final.get("error") or ""
+    error = error.get("message") or "" if isinstance(error, dict) else error or (final.get("type") == "error" and final.get("message") or "")
+    spoken = [number for number, row in enumerate(rows) if row.get("type") == "tool_call"]  # Grok gives its answer in pieces.
+    pieces = "".join(str(row.get("data")) for row in rows[spoken[-1] if spoken else 0:] if row.get("type") == "text")
+    said = last.read_text(encoding="utf-8", errors="replace") if last.exists() else error or final.get("result") or final.get("response") or pieces
     windows = [(row.get("rate_limit_info") or {}).get("status") for row in rows if row.get("type") == "rate_limit_event"]
-    return final.get("api_error_status") == 429 and windows[-1:] == ["rejected"]
+    refusal = next((value for row in errors.splitlines() if row.startswith("AGY_ERROR:") for value in parsed(row[10:])), {})
+    limit = (final.get("api_error_status") == 429 and windows[-1:] == ["rejected"]
+             or bool(re.match(r"(Error: )?You(['’]ve)? (hit|reached) (your|the) [^.]*\b(limit|cap)\b", error))
+             or refusal.get("status") == "RESOURCE_EXHAUSTED"
+             and bool(re.search(r"\b(quota|limit) reached\b|exhausted your quota", str(refusal.get("short_error")))))
+    return said.strip() or errors[-600:], limit
 
 
 class Watch:
     """What the keeper does beside a living run: it notes that it began and what it took, and ends it when the record says so."""
-    def __init__(self, goal, begun, row, talk, out, given, work):
-        self.goal, self.begun, self.row, self.talk, self.out, self.given, self.work = goal, begun, row, talk, out, given, str(work)
+    def __init__(self, goal, begun, row, talk, home, out, given, work):
+        self.goal, self.begun, self.row, self.talk, self.home, self.out, self.given, self.work = goal, begun, row, talk, home, out, given, str(work)
         self.untaken = bool(given)
         self.pid, self.why, self.members, self.stamp, self.next = None, "", {}, None, 0
 
@@ -1197,15 +1248,16 @@ class Watch:
     def began(self, pid):
         self.pid = pid or 0
         self.note("started", pid=pid, birth=(processes() or {}).get(pid, (0, None))[1], engine=self.row["engine"],
-                  model=self.row["model"] or None, talk=self.talk, worktree=self.work)
+                  model=self.row["model"] or None, talk=self.talk, home=self.home, worktree=self.work)
 
     def read(self):
-        """The model's first act shows that it was given its prompt; Codex names the conversation before that."""
+        """The model's first act shows that it was given its prompt; Codex and Antigravity name the conversation before that."""
         if self.untaken and any(map(acted, printed(self.out))):
             self.note("taken", ids=self.given)
             self.untaken = False
         if self.talk is None:
-            self.talk = next((value["thread_id"] for value in printed(self.out) if value.get("type") == "thread.started"), None)
+            self.talk = next((value.get("thread_id") or value.get("conversation_id") for value in printed(self.out)
+                              if value.get("type") == "thread.started" or value.get("event") == "init"), None)
             if self.talk:
                 self.note("talk", talk=self.talk)
 
@@ -1229,12 +1281,23 @@ def run(goal, begun):
     name, attempt, lead = begun["part"], begun["attempt"], goal.plan["lead"]
     need(Path(lead["at"]).is_dir(), f"the folder whose pins say who builds is gone ({lead['at']}): plan the goal again from where it is now")
     row = builder(Path(lead["at"]), lead["engine"])
-    place, talk = settle(goal, begun, row["engine"])
+    variable = HOMES.get(row["engine"])
+    place, past = settle(goal, begun, row["engine"])
     part, work = goal.read().part(name), Path(place["worktree"])
+    # A conversation is found only in the folder it was begun in, with the login that is there; without one the run has the login of
+    # now. Where none was written down, or it is the same, the environment stays as it is. The default folder is never named: to
+    # Claude any folder the variable names is another login.
+    here = variable and (os.path.join(work, os.environ[variable]) if os.environ.get(variable) else DEFAULT)
+    talk, home = past or (None, None)
+    env = {**os.environ, variable: home} if home and home != here else None
+    if home == DEFAULT and env:
+        del env[variable]
+    home = home or here
     spot = Spot(work, Path(git(work, "rev-parse", "--absolute-git-dir")[1]), goal.common)
     (work / ".devlyn/acceptance.json").unlink(missing_ok=True)  # Only what this run accepts itself counts.
-    # Who reviews is read here: a run in a sandbox may not ask the engines what they offer.
-    named = [*reviewers(shared("role-config")["resolve"](Path(lead["at"]), lead["engine"]))]
+    # Who reviews is read here, with the login the run has: a run in a sandbox may not ask the engines what they offer.
+    roles = shared("role-config")
+    named = [*reviewers(roles["resolve"](Path(lead["at"]), lead["engine"], models=functools.partial(roles["codex_models"], env)))]
     save(spot.own / "devlyn-goal.json", {"goal": goal.id, "part": name, "attempt": attempt, "reviewers": named})
     before = part.of("begin", attempt - 1)
     news = [f"Decided since: {one['n']}. {one['text']}" for one in goal.plan["decisions"][before["decided"]:]] if before else []
@@ -1246,28 +1309,25 @@ def run(goal, begun):
     out, err, last = (part.home / f"run-{attempt}.{kind}" for kind in ("out", "err", "last"))
     argv, talk = LAUNCH[row["engine"]](goal, spot, row, "\n".join([PROMPT, *news]), talk, last)
     with contextlib.ExitStack() as stack:
-        env = None
-        if row["engine"] == "claude":
-            argv, env = stack.enter_context(shared("unattended-tools")["claude_launch"](argv, work))
+        argv, env = stack.enter_context(shared("unattended-tools")["launch"](argv, work, env))
         stdout, stderr = (stack.enter_context(path.open("wb")) for path in (out, err))
-        watch = Watch(goal, begun, row, talk, out, [fact["id"] for fact in part.pending], work)
+        watch = Watch(goal, begun, row, talk, home, out, [fact["id"] for fact in part.pending], work)
         platform = shared("platform-support")
         code = platform["run_process"](platform["native_argv"](argv, cwd=work), subprocess.DEVNULL, 0, watch=watch,
                                        cwd=work, env=env, stdout=stdout, stderr=stderr)
     if watch.pid is None:
         watch.began(None)
     watch.read()
+    if code == shared("unattended-tools")["UNSTARTED"] and not watch.why:
+        watch.note("end", why="failed", code=code, text=line(err.read_text(encoding="utf-8", errors="replace").strip()))
+        return ""
     if watch.why:
         # Codex runs in a group of its own behind its wrapper. What cannot be shown to have ended gets no "end", and the next
         # attempt a worktree of its own. A Windows job has ended everything.
         if os.name == "nt" or watch.members and finish_off(watch.members):
             watch.note("end", why=watch.why)
         return ""
-    rows = [*printed(out)]
-    final = next((row for row in reversed(rows) if row.get("type") in ("result", "turn.failed")), {})
-    said = last.read_text(encoding="utf-8", errors="replace") if last.exists() else final.get("result") or (final.get("error") or {}).get("message") or ""
-    said = said.strip() or err.read_text(encoding="utf-8", errors="replace").strip()[-600:]
-    return judge(goal, begun, code, said, limited(rows, final))
+    return judge(goal, begun, code, *ending(out, err, last))
 
 
 def origin(goal):
@@ -1376,13 +1436,22 @@ def quiet(work):
     return True
 
 
+def talked(part):
+    """The facts that name a conversation of this part. A run whose engine was never started had none."""
+    unstarted = {fact["attempt"] for fact in part.log if fact["event"] == "end" and fact.get("code") == shared("unattended-tools")["UNSTARTED"]}
+    return [fact for fact in part.log if fact.get("talk") and fact["attempt"] not in unstarted]
+
+
 def conversation(part, last, begun, engine):
-    """The conversation the last run in this worktree had, when this engine can go on with it. One that did not come back is not
-    tried twice: the brief is enough for a fresh run."""
-    before, was = part.of("end", begun["attempt"] - 1) or {}, part.last("started") or {}
-    talks = [fact for fact in part.log if fact.get("talk") and fact["attempt"] >= last["attempt"]]
-    stuck = begun["again"] and before.get("code") and talks and talks[0]["attempt"] < begun["attempt"] - 1
-    return talks[-1]["talk"] if talks and was.get("engine") == engine and not stuck else None
+    """The last conversation in this worktree, with the folder its engine keeps it in, when this engine can go on with it: all three
+    from the one run that had it. One that did not come back is not tried twice: the brief is enough for a fresh run."""
+    talks = [fact for fact in talked(part) if fact["attempt"] >= last["attempt"]]
+    had = talks and part.of("started", talks[-1]["attempt"])
+    if not had or had["engine"] != engine or had.get("home") not in (None, DEFAULT) and not Path(had["home"]).is_dir():
+        return None
+    before = part.of("end", begun["attempt"] - 1) or {}
+    stuck = begun["again"] and before.get("code") and talks[0]["attempt"] < begun["attempt"] - 1
+    return None if stuck else (talks[-1]["talk"], had.get("home"))
 
 
 def fresh_start(goal, part, last, holds):
@@ -1572,72 +1641,122 @@ def addressed(common, who, target, *, goal_first=False):
         found = goals_named + [(goal, target) for goal in known if any(part.id == target for part in goal.parts)]
     for closer in (*(() if target else (lambda goal: goal.led_by(who),)), lambda goal: goal.state in ("working", "stopped")):
         found = [one for one in found if closer(one[0])] or found
-    need(found, f"no goal here has a part {target}" if target else "no goal is at work here: do it yourself")
-    need(len(found) == 1, f"which one? Name it: {', '.join(goal.id + '/' + (part or '') for goal, part in found)}")
+    need(found, f"no goal here has a part {target}" if target else "no goal is at work here: do it yourself", "unknown")
+    need(len(found) == 1, f"which one? Name it: {', '.join(goal.id + '/' + (part or '') for goal, part in found)}", "unclear")
     return found[0]
 
 
 def tell(args):
+    """Say what became of the words, a line for each part or goal they were for: for a model the sentence, for an app all of it as JSON."""
+    said = []
+    with told(said, args.target or args.to):
+        for goal, name, act in meant(args):
+            with told(said, name, goal):
+                said += act()
+    # Words that came back, since their part landed first, are on record, but nobody does them.
+    failed = [one for one in said if one["result"] in ("refused", "unknown") or one["why"] == "landed" and not args.stop]
+    for one in said:
+        print(json.dumps(one, ensure_ascii=False) if args.json else one["text"], file=sys.stderr if one in failed and not args.json else sys.stdout)
+    return int(bool(failed))
+
+
+@contextlib.contextmanager
+def told(said, name, goal=None):
+    """The one rule for what fails: only what was decided before anything was written for this part or goal is "refused". After that
+    nobody can say how far it came, and it is "unknown". What was said for the others stays said."""
+    try:
+        yield
+    except failures() as exc:
+        text, why = reason(exc), getattr(exc, "why", None)
+        said.append(became("unknown", f"{name or goal.id}: what became of it is not known: {text}. See {ME} status {goal.id}", name) if goal and goal.wrote
+                    else became("refused", text, name, why=why))
+
+
+def became(result, text, part=None, attempt=None, why=None):
+    """What became of words, as data. "result": taken (a run has them), kept (for a run to come), recorded (for its reader to find),
+    stopped, refused or unknown; "why" says it closer in one word, where there is more to say."""
+    return {"result": result, "part": part, "attempt": attempt, "why": why, "text": text}
+
+
+def meant(args):
+    """Whom the words are for: each goal, the part, and what is then done for it. Nothing is written here."""
     spot = here()
     mark, who = marked(spot), caller(spot)
     if mark:
         need(args.ask or args.note, f"a part gives no orders: {ME} tell --ask \"<question>\", or tell --note \"<words>\" --to <part>")
         goal, name = Goal(spot.common, mark["goal"]).read(), mark["part"]
         need(mark["attempt"] == goal.part(name).attempt, f"{name} goes on in another run: end yours, and change nothing more")
-        return print(ask(goal, name, args.ask) if args.ask else note(goal, name, args.note, args.to))
+        return [(goal, name, functools.partial(ask, goal, name, args.ask)) if args.ask else (goal, args.to, functools.partial(note, goal, name, args.note, args.to))]
     need(not args.ask, "only a part asks; you are asked")
     if args.owner:
-        return print(owner(spot.common, who, args))
+        some = at_work(spot.common) if args.all else [addressed(spot.common, who, args.target, goal_first=True)[0]]
+        need(some, "no goal is at work here: do it yourself")
+        return [(goal, None, functools.partial(owner, goal, who, args.owner)) for goal in some]
     goal, name = addressed(spot.common, who, args.to if args.note else args.target)
+    need(args.note or args.stop or name and args.words, f"tell whom what? {ME} tell <part> \"<words>\"")
+    return [(goal, name, functools.partial(led, goal, name, who, args))]
+
+
+def led(goal, name, who, args):
+    """What a session tells that is no part of the goal. Then the one that leads goes on with it and hears what is new."""
+    by = "the lead" if goal.led_by(who) else None
     if args.note:
-        answer = note(goal, "the lead" if goal.led_by(who) else who["engine"] or "the user", args.note, name)
+        said = note(goal, by or who["engine"] or "the user", args.note, name)
     elif args.stop:
-        answer = stop(goal, name)
+        said = stop(goal, name)
     else:
-        need(name and args.words, f"tell whom what? {ME} tell <part> \"<words>\"")
-        answer = order(goal, name, args.words, "the lead" if goal.led_by(who) else f"a {who['engine']} session" if who["engine"] else "the user")
+        said = order(goal, name, args.words, by or (f"a {who['engine']} session" if who["engine"] else "the user"))
     if take_lead(goal, who):
         advance(goal, fresh=True, but=name)  # Its answer already says what became of that part.
-        tell_lead(goal, who)
-    print(answer)
+        if not args.json:  # An app shows one answer; what else there is to hear waits for the lead's next command.
+            tell_lead(goal, who)
+    return said
 
 
 def order(goal, name, text, by):
     """Give a part words that change its work, and say what became of them."""
     with goal.locked():
         part = goal.part(name)
-        need(not part.landed, f"{name} has landed: a new part in the plan carries a change")
-        need(part.state != "dropped", f"{name} was dropped: name it in the plan again")
+        need(not part.landed, f"{name} has landed: a new part in the plan carries a change", "landed")
+        need(part.state != "dropped", f"{name} was dropped: name it in the plan again", "dropped")
         # They go into the prompt, and a command line has an end, which Windows counts in UTF-16.
         prompt = "".join([text, *(fact["text"] for fact in part.pending)]).encode("utf-16-le", "surrogatepass")
-        need(len(prompt) <= 2 * 20000, "too long for a prompt: put it in a file of the project and say where")
+        need(len(prompt) <= 2 * 20000, "too long for a prompt: put it in a file of the project and say where", "long")
         word = goal.say("order", text, by, name)["id"]
+    return [carried(goal, name, word)]
+
+
+def carried(goal, name, word):
+    """Wait until a run has these words, or nobody is there to take them."""
     deadline, tries, trouble = time.monotonic() + 120, 0, ""
     while time.monotonic() < deadline:
         part = goal.read().part(name)
         taken = next((fact for fact in part.log if fact["event"] == "taken" and word in fact["ids"]), None)
         if taken:
-            return f"{name}: {'started' if taken['attempt'] == 1 else 'resumed'} with it, run {taken['attempt']}, {clock(taken['at'])}"
-        need(word in [fact["id"] for fact in part.pending], f"{name} landed before your words reached it: a new part in the plan carries them")
+            return became("taken", f"{name}: {'started' if taken['attempt'] == 1 else 'resumed'} with it, run {taken['attempt']}, {clock(taken['at'])}",
+                          name, taken["attempt"])
+        if word not in [fact["id"] for fact in part.pending]:
+            return became("recorded", f"{name}: landed before your words reached it; a new part in the plan carries them", name, why="landed")
         if not part.held:
             if part.unmet():
-                return f"{name}: waits for {', '.join(part.unmet())}; your words are kept for the brief it starts with"
+                return became("kept", f"{name}: waits for {', '.join(part.unmet())}; your words are kept for the brief it starts with", name, why="waits")
             if tries == 2:
                 break
             tries += 1
             try:  # What started from it has to hear of it too: a delivery made from it may still be under way.
                 launch(goal, [one.id for one in goal.parts if one.id == name or one.due()])
-            except GoalError as exc:
+            except failures() as exc:
                 trouble = str(exc)
         time.sleep(0.1)
     part = goal.read().part(name)
-    return f"{name}: your words are kept for its next run, and nobody has taken them yet: {trouble or line(part.standing[2]) or part.state}"
+    return became("kept", f"{name}: your words are kept for its next run, and nobody has taken them yet: {trouble or line(part.standing[2]) or part.state}",
+                  name, why="untaken")
 
 
 def stop(goal, name):
     """End the runs of a part, or of the whole goal, and keep their work. The whole goal is one fact: no crash stops half of it."""
     with goal.locked():
-        need(not name or not goal.part(name).landed, f"{name} has landed: nothing of it runs")
+        need(not name or not goal.part(name).landed, f"{name} has landed: nothing of it runs", "landed")
         names = [part.id for part in goal.parts if part.id == (name or part.id) and part.state not in ("landed", "dropped")]
         before = {part.id: part.state for part in goal.parts}
         goal.record("stop", parts=names)
@@ -1646,39 +1765,40 @@ def stop(goal, name):
     while any(part.held for part in goal.read().parts if part.id in names) and time.monotonic() < deadline:
         time.sleep(0.2)
     said = []
-    for part in (part for part in goal.parts if part.id in names):
-        said.append(f"{part.id}: " + (
-            "is still being ended; see status" if part.held else "landed before it could be stopped" if part.landed else
-            "told to stop, but its run cannot be shown to have ended: look for what still uses " + part.place["worktree"] if part.loose else
-            f"stopped, but its pull request could not be taken back, and GitHub may merge it: {part.landing['text']}" if part.outdated else
-            f"run ended {clock(now())}, work kept" if before[part.id] == "working" else "stopped, work kept"))
-    return "\n".join(said) or "nothing of it runs"
+    for part in (part for part in goal.read().parts if part.id in names):  # Anew: a keeper's last word comes just before it lets go.
+        result, why, text = (
+            ("recorded", "ending", "is still being ended; see status") if part.held else
+            ("recorded", "landed", "landed before it could be stopped") if part.landed else
+            ("recorded", "unproven", "told to stop, but its run cannot be shown to have ended: look for what still uses " + part.place["worktree"])
+            if part.loose else
+            ("stopped", "open", f"stopped, but its pull request could not be taken back, and GitHub may merge it: {part.landing['text']}")
+            if part.outdated else
+            ("stopped", None, f"run ended {clock(now())}, work kept" if before[part.id] == "working" else "stopped, work kept"))
+        said.append(became(result, f"{part.id}: {text}", part.id, part.attempt or None, why))
+    return said or [became("stopped", "nothing of it runs", why="nothing")]
 
 
-def owner(common, who, args):
+def owner(goal, who, text):
     """Write the user's words down verbatim, and for a goal another session leads, for that lead to hear."""
-    some = at_work(common) if args.all else [addressed(common, who, args.target, goal_first=True)[0]]
-    need(some, "no goal is at work here: do it yourself")
-    said = []
-    for goal in some:
-        with goal.locked():
-            mine = goal.led_by(who)
-            goal.renew(goal.hear([args.owner], who, tell=not mine))
-            goal.write()
-            gone = lives(goal.plan["lead"], processes()) is False
-        launch(goal, [part.id for part in goal.parts if part.outdated and part.due()])
-        said.append(f"{goal.id}: recorded as the user's words. " + (
-            f"You lead it: if they change a part, {ME} plan <file> with that part changed." if mine else
-            "Its lead is waiting and gets them now." if goal.waited_for else
-            f"Its lead's session is gone: nobody gets them until a session goes on with the goal ({ME} status {goal.id} --wait)." if gone else
-            "Its lead is not waiting: it gets them at its next goal.py command."))
-    return "\n".join(said)
+    with goal.locked():
+        mine = goal.led_by(who)
+        goal.renew(goal.hear([text], who, tell=not mine))
+        goal.write()
+        gone = lives(goal.plan["lead"], processes()) is False
+    launch(goal, [part.id for part in goal.parts if part.outdated and part.due()])
+    why, text = (
+        ("yours", f"You lead it: if they change a part, {ME} plan <file> with that part changed.") if mine else
+        ("now", "Its lead is waiting and gets them now.") if goal.waited_for else
+        ("gone", f"Its lead's session is gone: nobody gets them until a session goes on with the goal ({ME} status {goal.id} --wait).") if gone else
+        ("later", "Its lead is not waiting: it gets them at its next goal.py command."))
+    return [became("recorded", f"{goal.id}: recorded as the user's words. {text}", why=why)]
 
 
 def ask(goal, name, text):
     with goal.locked():
         goal.say("ask", text, name, name)
-    return f"asked; your lead {'is' if goal.waited_for else 'is not'} waiting. Commit what is done and end your run: you are resumed with the answer."
+    return [became("recorded", f"asked; your lead {'is' if goal.waited_for else 'is not'} waiting. Commit what is done and end your run: "
+                               "you are resumed with the answer.", name)]
 
 
 def note(goal, by, text, name):
@@ -1689,7 +1809,7 @@ def note(goal, by, text, name):
             one.id == name and part.state != "finished" or one.joins and name in upstream(goal.live(), one.id))]
         need(readers, f"nobody would read it: {name} is {part.state}")
         goal.say("note", text, by, name)
-    return f"noted: {' and '.join(readers)} read{'s' if len(readers) == 1 else ''} it in the next brief; nobody is woken."
+    return [became("recorded", f"noted: {' and '.join(readers)} read{'s' if len(readers) == 1 else ''} it in the next brief; nobody is woken.", name)]
 
 
 def show(goal):
@@ -1780,7 +1900,7 @@ def described_part(part):
     state, kind, text, others, since = part.standing
     ran, run = part.of("started", part.attempt) or {}, None
     if part.begun:
-        talks = [fact["talk"] for fact in part.log if fact.get("talk") and fact["attempt"] == part.attempt]
+        talks = [fact["talk"] for fact in talked(part) if fact["attempt"] == part.attempt]
         sign = datetime.datetime.fromtimestamp(part.sign(), datetime.timezone.utc).isoformat(timespec="seconds")
         run = {"attempt": part.attempt, **{key: ran.get(key) for key in ("engine", "model", "pid", "birth")},
                "conversation": talks[-1] if talks else None, "worktree": part.place["worktree"] if part.place else None,
@@ -1814,7 +1934,7 @@ def main():
     actions = parser.add_subparsers(dest="action", required=True, metavar="begin|plan|tell|status")
     maybe, flag = {"nargs": "?"}, {"action": "store_true"}
     for verb, about, options in (
-            ("begin", "who builds, who reviews, who else writes here; in a part's folder its brief", {"--engine": {"help": "this CLI"}}),
+            ("begin", "who builds, who reviews, who else writes here; in a part's folder its brief", {"--engine": {"help": "this CLI", "type": str.lower}}),
             ("plan", "check a division and start it, or change it", {
                 "file": maybe, "--form": {**flag, "help": "print the form of a plan"},
                 "--asked": {**flag, "help": "the user's own words ask for parallel work: the sizes do not decide"}}),
@@ -1823,7 +1943,8 @@ def main():
                 "--stop": {**flag, "help": "end the run of this part, or of the whole goal, and keep its work"},
                 "--owner": {"metavar": "WORDS", "help": "the user's words, verbatim"}, "--all": {**flag, "help": "with --owner: for every goal"},
                 "--ask": {"metavar": "QUESTION", "help": "from a part: ask the lead, then end your run"},
-                "--note": {"metavar": "WORDS", "help": "something a part should know; wakes nobody"}, "--to": {"metavar": "PART"}}),
+                "--note": {"metavar": "WORDS", "help": "something a part should know; wakes nobody"}, "--to": {"metavar": "PART"},
+                "--json": {**flag, "help": "say what became of the words as data"}}),
             ("status", "how each part stands", {
                 "goal": maybe, "--wait": {**flag, "help": "return on the first thing that concerns the lead"}, "--json": flag,
                 "--all": {**flag, "help": "also what is long over"}}),
@@ -1833,13 +1954,10 @@ def main():
             action.add_argument(name, **option)
     args = parser.parse_args()
     try:
-        {"begin": begin, "plan": plan, "tell": tell, "status": status, "keep": keep}[args.action](args)
-        return 0
-    except PermissionError as exc:
-        print(f"{exc}: the record is in the project's Git directory; a sandboxed session runs goal.py outside its sandbox", file=sys.stderr)
-    except (GoalError, OSError, ValueError, completion()["CompletionError"]) as exc:
-        print(str(exc), file=sys.stderr)
-    return 1
+        return {"begin": begin, "plan": plan, "tell": tell, "status": status, "keep": keep}[args.action](args) or 0
+    except failures() as exc:
+        print(reason(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

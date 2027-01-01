@@ -11,14 +11,15 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 ADAPTERS_DIR="$SCRIPT_DIR/adapters"
 
-TARGETS=(claude codex omp grok cursor pi)
-KINDS=(cli-engine cli-engine cli-engine cli-engine cli-engine orchestrator-only)
-BINARIES=(claude codex omp grok cursor-agent "")
+TARGETS=(claude codex omp grok antigravity cursor pi)
+KINDS=(cli-engine cli-engine cli-engine cli-engine cli-engine cli-engine orchestrator-only)
+BINARIES=(claude codex omp grok agy cursor-agent "")
 INSTALL_HINTS=(
   "see https://docs.anthropic.com/en/docs/claude-code"
   "npm install -g @openai/codex"
   "brew install can1357/tap/omp"
   "see https://x.ai/cli"
+  "see https://antigravity.google/docs/cli"
   "curl https://cursor.com/install -fsS | bash"
   ""
 )
@@ -49,7 +50,7 @@ check_review() {
   if grep -Eq $'^## Review\r?$' "$1" 2>/dev/null; then printf 'yes'; else printf 'no'; fi
 }
 
-printf '%-8s %-17s %-8s %-8s %-9s %-7s %s\n' \
+printf '%-11s %-17s %-8s %-8s %-9s %-7s %s\n' \
   'target' 'kind' 'binary' 'adapter' 'executor' 'review' 'note'
 
 for i in "${!TARGETS[@]}"; do
@@ -76,6 +77,6 @@ for i in "${!TARGETS[@]}"; do
       ;;
   esac
 
-  printf '%-8s %-17s %-8s %-8s %-9s %-7s %s\n' \
+  printf '%-11s %-17s %-8s %-8s %-9s %-7s %s\n' \
     "$target" "$kind" "$binary" "$adapter" "$executor" "$review" "$note"
 done

@@ -53,7 +53,7 @@ A risky change (one that holds state, runs concurrently, waits on another proces
 
 `python3 <skills>/_shared/scorecard.py --repo <checkout>` prints the last seven days of any GitHub repository: merges per day, hours from the first commit to the merge, size with the share over 2,000 changed lines, commits per pull request, and fix commits after the first. From the checkout's Git it adds how often a commit typed `refactor`, `style` or `perf` had to edit existing tests (change or delete lines of a file that was a test; added lines alone are a new test), with the test files it edited, listed by the path they had before the edit, so a test renamed in the window appears under each name it was edited under (one edited that way twice tests how the code is written rather than what it does: rewrite it to the behavior or delete it), and test lines per production line in `fix` commits. Each of these stands beside `listed`, the typed commits in pull requests GitHub listed whole; `counted`, those in pull requests where git showed every commit of the number's types, which the number comes from; and `unlisted_pull_requests` and `unread_pull_requests`, the pull requests left out because GitHub did not list every commit, or because git could not show one (a merge, a commit the checkout lacks, a shallow clone, or a warning from git). A number with nothing to count from is null; without conventional commit types, `listed` is 0. `--since` and `--until` choose other days. `<skills>` is the skills folder of your install: `.claude/skills` for Claude Code or `.agents/skills` for the other agents, in the project, or in your home folder for a global install. It needs `gh`, signed in.
 
-Non-Claude agents (Codex / omp / Pi / Grok): the default choice installs the skills for them. In Codex / omp / Pi, use `$devlyn-ideate`; in Grok, use `/devlyn-ideate`, the same slash-command form as Claude Code. A drain from any CLI other than Claude Code or Codex needs [a pinned executor](#executor--devlyn-engines).
+Non-Claude agents (Codex / omp / Pi / Grok): the default choice installs the skills for them. In Codex / omp / Pi, use `$devlyn-ideate`; in Grok, use `/devlyn-ideate`, the same slash-command form as Claude Code. A drain from omp or Pi needs [a pinned executor](#executor--devlyn-engines).
 
 ### Terminal sessions — `devlyn run`
 
@@ -74,7 +74,7 @@ A bare intent is planned and, when your request authorizes the work, added and d
 
 ### A goal in parts
 
-Give one big goal; you need not split it. When a request has parts of 2,000 lines or more each that change different files and can each be checked alone, or you ask for parallel work, the session writes the split down as data and `_shared/goal.py plan` starts a run for each part, in a worktree of its own, from a brief the tool builds: your words, the decisions the parts share, what this part owns and the check that proves it. Each part has its own change reviewed and repairs what that finds, so reviews run side by side too. A last part brings them together, has only what the join adds reviewed, checks the whole against your words and delivers it. One writer is the rule: the split is made only when the sizes the session expects say that side by side saves more than starting, reviewing and joining cost (in a trial one writer finished a goal of 3,400 lines first), or when you asked for it in your own words. Claude Code and Codex build parts; a session of another engine divides work once it has [a pinned executor](#executor--devlyn-engines).
+Give one big goal; you need not split it. When a request has parts of 2,000 lines or more each that change different files and can each be checked alone, or you ask for parallel work, the session writes the split down as data and `_shared/goal.py plan` starts a run for each part, in a worktree of its own, from a brief the tool builds: your words, the decisions the parts share, what this part owns and the check that proves it. Each part has its own change reviewed and repairs what that finds, so reviews run side by side too. A last part brings them together, has only what the join adds reviewed, checks the whole against your words and delivers it. One writer is the rule: the split is made only when the sizes the session expects say that side by side saves more than starting, reviewing and joining cost (in a trial one writer finished a goal of 3,400 lines first), or when you asked for it in your own words. Claude Code, Codex, Grok and Antigravity (Google's Gemini models) build parts, each for a session of its own engine; a session of another engine divides work once it has [a pinned executor](#executor--devlyn-engines).
 
 One record per goal in the repository's Git directory holds what was said, decided, owned, waited for and finished, so no session has to carry it and a crash anywhere leaves something the next command goes on from. `goal.py status` shows each part. New words reach a part in seconds (`goal.py tell`): its run is ended and the same conversation goes on with them. A result made before your words changed cannot land. Before its first edit a session runs `goal.py begin`, which says who builds, who reviews, whether another session writes the same checkout and what the goals at work own; it holds nobody up. Opened in a Devlyn pane, the parts end with that pane and say so; in a plain terminal they go on without it. Needs Git 2.38 or newer.
 
@@ -102,20 +102,27 @@ for allocation, acceptance and writer cessation, and
 
 ### Executor — `/devlyn-engines`
 
-The orchestrator is the CLI you opened (Claude Code, Codex, omp, Pi or Grok); the contract is symmetric (`CLAUDE.md` ↔ `AGENTS.md`), so the loop's file artifacts carry over if you switch. The executor does the implementation work, direct or drained: the engine pinned in machine-local `.devlyn/engines.json`, else the one you pinned for every project in `~/.devlyn/engine-defaults.json` (there with a model and effort if you name them), else the CLI you opened. Reviewers are pinned the same way. Only Claude and Codex can execute, so a drain from any other CLI needs `devlyn-engines executor <claude|codex>`.
+The orchestrator is the CLI you opened (Claude Code, Codex, omp, Pi or Grok); the contract is symmetric (`CLAUDE.md` ↔ `AGENTS.md`), so the loop's file artifacts carry over if you switch. The executor does the implementation work, direct or drained: the engine pinned in machine-local `.devlyn/engines.json`, else the one you pinned for every project in `~/.devlyn/engine-defaults.json` (there with a model and effort if you name them), else the CLI you opened. Reviewers are pinned the same way. Claude, Codex, Grok and Antigravity (`agy`) can execute, so a drain from any other CLI needs `devlyn-engines executor <claude|codex|grok|antigravity>`. The Gemini CLI (`gemini`) is not among them: it is a program apart from Antigravity, and no stable way to go on with an ended conversation was found in it.
 
 `/devlyn-engines` with no arguments shows the executor and the engines detected on this machine; `executor <name>` pins one and `clear` removes the pin. A pin is a promise: an unavailable pinned engine stops dispatch with `BLOCKED:<engine>-unavailable`, and a name with no executor-eligible `_shared/adapters/<name>.adapter.md` stops with `BLOCKED:invalid-engine-config`. Adapters ship with devlyn-cli releases; a reinstall replaces `_shared`.
 
 Reviewers sit beside it: `reviewers <name>...` stores the reviewers you require under `reviewers` in the same file (said for every project, in the user's), each an engine whose adapter has a `## Review` section, optionally as `engine/model` or `engine/model/effort` where that section takes them, and `reviewers clear` removes them. A Codex model named without its version (`codex/astra/xhigh`) is the newest one Codex lists each time a review starts; a full id stays that model. Sessions read them before a review and start each with the read-only line the status prints; one that cannot start is named in the report with its reason. Nothing is chosen for you: with no reviewers pinned, no engine is picked to review. Like the executor pin, they hold for this checkout, or for every project when you say so.
 
 Unattended children disable owner-desktop and account drivers: every monitored
-Codex child, every `claude` part of a goal and every `claude` drain executor (including `.exe`/`.cmd`/`.bat`)
-uses a launch-only policy. Wrapped Claude launches (such as `env … claude` or
+Codex child, every `claude` part of a goal or drain executor (including `.exe`/`.cmd`/`.bat`) and every
+Grok or Antigravity run that implements, also one started by a pin, uses a launch-only policy. Wrapped launches (such as `env … claude` or
 `node …/claude-code/cli.js`) and ambiguous `node …/cli.js` wrappers are refused;
-invoke Claude directly as argv[0]. A shell command or script that starts an engine
-itself (for example `sh -c '…'`) is not inspected.
-Other engines have no tool guard. Interactive sessions and user settings files stay
-unchanged. Add your own server denies in `~/.devlyn/unattended-tools.json`, for
+invoke the engine directly as argv[0]. A shell command or script that starts an engine
+itself (for example `sh -c '…'`) is not inspected, and of Grok and Antigravity only the first word
+given to an interpreter, or to `env` after its variables, is.
+In Grok the servers of Claude's, Cursor's and the account's settings and of plugins, also of those
+installed for Claude, are left out of the run, because a second one can take the place of the one a
+live session uses; your own Grok servers stay. A plugin that also has hooks stays as it is, since a
+hook may forbid something: its server starts and its tools are refused. A Grok review starts the same way.
+Antigravity cannot leave a server out of one run: all of them start, and their tools and its browser
+are refused.
+Interactive sessions and user settings files stay
+unchanged. Add your own server denies for Codex, Claude and Grok in `~/.devlyn/unattended-tools.json`, for
 example `{"codex":["my-desktop"],"claude":["my.server"]}`; omitted keys mean no
 extra denies, and an absent file means defaults only. Malformed files refuse
 the launch. Codex only overrides names returned by its MCP list, verifies they

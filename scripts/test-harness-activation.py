@@ -135,7 +135,7 @@ class ActivationTests(unittest.TestCase):
                 self.assertEqual(plan['release'], self.release)
                 self.assertEqual(plan['channels']['engine'], engine)
                 self.assertNotEqual(plan['channels']['overall'], 'disabled')
-                self.assertEqual(plan['channels']['executor']['supported'], engine in ('claude', 'codex'))
+                self.assertEqual(plan['channels']['executor']['supported'], engine in ('claude', 'codex', 'grok', 'antigravity'))
                 if engine in flags:
                     self.assertIn(flags[engine], plan['engineArgs'])
                 if engine in ('cursor', 'antigravity'):
@@ -1079,7 +1079,8 @@ process.stdout.write(JSON.stringify(JSON.parse(process.argv[2]).map(([cwd, env, 
         prompt = ctx['initialPrompt']
         channels = {'engine': ctx['engine'], 'version': ctx['version'], 'accountRef': 'fixture',
                     'hide': {'state': 'disabled', 'mechanism': None, 'reasons': []},
-                    'executor': {'supported': False, 'reasons': [{'code': 'executor-unqualified', 'params': {'engine': ctx['engine']}}]},
+                    'executor': {'supported': True, 'reasons': []} if ctx['engine'] == 'antigravity' else
+                                {'supported': False, 'reasons': [{'code': 'executor-unqualified', 'params': {'engine': ctx['engine']}}]},
                     'inheritedDevlyn': []}
         if prompt:
             channels.update(overall='partial', invocation={'kind': 'read-file', 'text': 'Read ' + str(self.package / 'config/skills/devlyn-ideate/SKILL.md')},

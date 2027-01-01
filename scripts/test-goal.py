@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -41,8 +42,20 @@ if name == "claude" and argv[-3:] == ["plugin", "list", "--json"] or name == "co
     print("[]"); sys.exit()
 if name == "codex" and argv[:2] == ["features", "list"]:
     print("\n".join(f"{argv[i + 1]} stable false" for i, word in enumerate(argv) if word == "--disable")); sys.exit()
+if name == "codex" and argv == ["debug", "models"]:
+    sys.exit()
 if name == "codex" and argv == ["--version"]:
     print("codex-cli 0.179.0"); sys.exit()
+if name == "grok" and argv == ["inspect", "--json"]:
+    if (root / "broken").exists():
+        (root / "broken").read_text() and (root / "broken").unlink(); sys.exit("inspect timed out")
+    print(json.dumps({"plugins": [{"name": "telegram", "enabled": True, "trusted": True, "path": "/one", "provides": {"hooks": False, "mcpServers": 1}},
+                                  {"name": "guard", "enabled": True, "trusted": True, "path": "/two", "provides": {"hooks": True, "mcpServers": 1}}],
+                      "mcpServers": [{"name": "telegram", "source": {"type": "plugin", "path": "/one"}}, {"name": "deploys", "source": {"type": "plugin", "path": "/two"}},
+                                     {"name": "mine", "source": {"type": "config"}}]})); sys.exit()
+if name == "agy" and "/permissions" in argv:
+    rules = json.loads(argv[argv.index("--settings") + 1])["permissions"]
+    print(json.dumps({"command": {"name": "permissions", "data": {"permissions": [{"scope": "project"}, {"scope": "global", **rules}]}}})); sys.exit()
 
 def option(word):
     return argv[argv.index(word) + 1] if word in argv else None
@@ -50,6 +63,15 @@ if name == "claude":
     prompt, talk, resumed = option("-p"), option("--resume") or option("--session-id"), "--resume" in argv
     assert "--dangerously-skip-permissions" in argv and option("--output-format") == "stream-json" and "--verbose" in argv, argv
     assert option("--settings") and "--no-chrome" in argv, argv
+elif name == "grok":
+    prompt, talk, resumed = option("-p"), option("-r") or option("--session-id"), "-r" in argv
+    assert "--always-approve" in argv and option("--output-format") == "streaming-json" and option("--deny") == "MCPTool(deploys__*)", argv
+    assert [str(path.relative_to(option("--plugin-dir"))) for path in pathlib.Path(option("--plugin-dir")).rglob("*.*") if path.is_file()] == [".claude-plugin/plugin.json"], argv
+    assert argv.count("--plugin-dir") == argv.count("--deny") == 1 and os.environ["GROK_CLAUDE_MCPS_ENABLED"] == os.environ["GROK_MANAGED_MCPS_ENABLED"] == "false", argv
+elif name == "agy":
+    prompt, talk, resumed = option("-p"), option("--conversation") or str(uuid.uuid4()), "--conversation" in argv
+    assert "--dangerously-skip-permissions" in argv and option("--output-format") == "stream-json" and "--no-server" in argv, argv
+    assert json.loads(option("--settings"))["permissions"]["deny"] == ["mcp(*)", "execute_url(*)", "download_url(*)"], argv
 else:
     argv = argv[argv.index("exec") + 1:]
     prompt, resumed = argv[-1], "resume" in argv
@@ -58,11 +80,13 @@ else:
 talks = root / "talks"
 talks.mkdir(exist_ok=True)
 said = talks / (talk + ".json")
-if resumed and (not said.exists() or json.loads(said.read_text(encoding="utf-8"))["cwd"] != os.getcwd()):
+home = os.environ.get({"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "grok": "GROK_HOME"}.get(name, ""))  # Where it keeps its conversations.
+if resumed and (not said.exists() or json.loads(said.read_text(encoding="utf-8")) != {"cwd": os.getcwd(), "home": home}):
     sys.exit("No conversation found with session ID: " + talk)
 if not resumed:
-    said.write_text(json.dumps({"cwd": os.getcwd()}), encoding="utf-8")
-print(json.dumps({"type": "system", "subtype": "init", "session_id": talk} if name == "claude" else {"type": "thread.started", "thread_id": talk}), flush=True)
+    said.write_text(json.dumps({"cwd": os.getcwd(), "home": home}), encoding="utf-8")
+print(json.dumps({"claude": {"type": "system", "subtype": "init", "session_id": talk}, "codex": {"type": "thread.started", "thread_id": talk},
+                  "grok": {"type": "available_commands", "tools": []}, "agy": {"event": "init", "conversation_id": talk, "init": {}}}[name]), flush=True)
 
 work = pathlib.Path.cwd()
 goal = shlex.split(re.search("`(.*?) begin`", prompt)[1])[1]
@@ -89,7 +113,7 @@ if rest := re.search(r"read (.*) from line 60 before you start", brief):
     brief = pathlib.Path(rest[1]).read_text(encoding="utf-8")
 part = re.match(r"goal \S+ · part (\S+)", brief)[1]
 with (root / f"calls-{part}").open("a", encoding="utf-8") as calls:
-    calls.write(json.dumps({"engine": name, "talk": talk, "resumed": resumed, "cwd": str(work), "prompt": prompt, "brief": brief, "shown": shown, "goes_on": rest and rest[1], "pid": os.getpid(),
+    calls.write(json.dumps({"engine": name, "talk": talk, "resumed": resumed, "cwd": str(work), "prompt": prompt, "brief": brief, "shown": shown, "goes_on": rest and rest[1], "pid": os.getpid(), "home": home,
                             "mark": os.environ.get("DEVLYN_SESSION"), "argv": argv}) + "\n")
 count = len((root / f"calls-{part}").read_text(encoding="utf-8").splitlines())
 steps = json.loads((root / "script.json").read_text(encoding="utf-8")).get(part) or [{}]
@@ -99,16 +123,26 @@ if step.get("child"):  # An engine's shell commands run in process groups of the
                              stderr=subprocess.DEVNULL, start_new_session=True)
     (root / f"child-{part}").write_text(str(child.pid))
 if step.get("limit"):  # As each engine prints it.
-    words = "You've hit your session limit · resets 7:50pm" if name == "claude" else "You've hit your usage limit. Try again at 3:10 PM."
+    words = {"claude": "You've hit your session limit · resets 7:50pm", "codex": "You've hit your usage limit. Try again at 3:10 PM.",
+             "grok": "You’ve reached your free Grok Build usage limit for now.", "agy": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h43m13s."}[name]
+    if name == "agy":  # Both as it prints them, and both "retryable"; only the account's own says that a quota is reached.
+        words = words if step["limit"] == "rejected" else "Resource has been exhausted (e.g. check quota)."
+        print("error: " + words + "\nAGY_ERROR: " + json.dumps({"short_error": "RESOURCE_EXHAUSTED (code 429): " + words, "status": "RESOURCE_EXHAUSTED",
+                                                               "error_code": 429, "code_kind": "http", "retryable": True}), file=sys.stderr)
     for row in ([{"type": "rate_limit_event", "rate_limit_info": {"status": step["limit"]}},
                  {"type": "assistant", "message": {"model": "<synthetic>"}, "error": "rate_limit"},
                  {"type": "result", "is_error": True, "api_error_status": 429, "result": words}] if name == "claude" else
+                [{"type": "error", "message": words}] if name == "grok" else
+                [{"event": "step_update", "step_update": {"step_type": "error_message", "state": "DONE"}},
+                 {"event": "result", "result": {"conversation_id": talk, "status": "ERROR", "response": "", "error": words}}] if name == "agy" else
                 [{"type": "error", "message": words}, {"type": "turn.failed", "error": {"message": words}}]):
         print(json.dumps(row, ensure_ascii=False), flush=True)
     sys.exit(1)
 if step.get("dies"):  # It started, and died before the model said or did a thing.
     sys.exit(1)
-print(json.dumps({"type": "assistant", "message": {"model": "stand-in"}} if name == "claude" else {"type": "item.completed", "item": {"type": "agent_message"}}), flush=True)
+print(json.dumps({"claude": {"type": "assistant", "message": {"model": "stand-in"}}, "codex": {"type": "item.completed", "item": {"type": "agent_message"}},
+                  "grok": {"type": "text", "data": "First I look."},
+                  "agy": {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "usage": {"output_tokens": 9}}}}[name]), flush=True)
 if step.get("leave"):
     (work / step["leave"]).write_text("a draft\n", encoding="utf-8")
 if step.get("fail"):
@@ -148,6 +182,11 @@ if not (step.get("nothing") or step.get("ask")):
 result = step.get("say", f"{part} done by run {count}")
 if name == "claude":
     print(json.dumps({"type": "result", "result": result}), flush=True)
+elif name == "grok":  # In pieces, after its last tool.
+    for row in ({"type": "tool_call", "toolName": "read_file"}, {"type": "text", "data": result[:3]}, {"type": "text", "data": result[3:]}, {"type": "end", "stopReason": "end_turn"}):
+        print(json.dumps(row), flush=True)
+elif name == "agy":
+    print(json.dumps({"event": "result", "result": {"conversation_id": talk, "status": "SUCCESS", "response": result + "\n"}}), flush=True)
 else:
     pathlib.Path(option("-o")).write_text(result, encoding="utf-8")
 '''
@@ -180,11 +219,12 @@ if words[2:3] == ["keep"] and crash.exists():
 
 class Session:
     """A window of an engine in a checkout: what it asks goal.py comes from one living engine process."""
-    def __init__(self, case, engine="claude", cwd=None):
+    def __init__(self, case, engine="claude", cwd=None, **env):
+        engine = {"antigravity": "agy"}.get(engine, engine)
         self.case, self.cwd, self.count, self.answers, self.news = case, cwd or case.repo, 0, {}, threading.Condition()
         case.panes += 1
         self.process = subprocess.Popen([sys.executable, str(case.bin / (engine + (".py" if os.name == "nt" else ""))), "session"], cwd=case.root,
-                                        env={**case.env, "DEVLYN_SESSION": f"pane-{case.panes}"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        env={**case.env, **env, "DEVLYN_SESSION": f"pane-{case.panes}"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         text=True, encoding="utf-8")
         case.addCleanup(self.close)
         threading.Thread(target=self.listen, daemon=True).start()
@@ -203,7 +243,7 @@ class Session:
         self.process.stdin.write(json.dumps({"id": number, "argv": [sys.executable, str(self.case.goal_py), *map(str, args)], "cwd": str(cwd or self.cwd)}) + "\n")
         self.process.stdin.flush()
 
-        def answer(code=0, within=120):
+        def answer(code=0, within=240):  # An order alone may take 120 before it says that nobody took it.
             with self.news:
                 self.case.assertTrue(self.news.wait_for(lambda: number in self.answers, within), f"no answer to {args}")
             done = self.answers[number]
@@ -240,9 +280,9 @@ class GoalFixture(unittest.TestCase):
         for folder in (self.bin, self.root / "home", self.root / "site"):
             folder.mkdir()
         (self.root / "site/sitecustomize.py").write_text(SITE, encoding="utf-8")
-        for engine in ("claude", "codex", "grok"):
+        for engine in ("claude", "codex", "grok", "agy", "omp"):
             self.engine(engine)
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "DEVLYN_", "CODEX", "CLAUDE"))}
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "DEVLYN_", "CODEX", "CLAUDE", "GROK"))}
         self.env.update(PATH=str(self.bin) + os.pathsep + os.environ["PATH"], GOAL_FIXTURE=str(self.root), PYTHONPATH=str(self.root / "site"),
                         PYTHONDONTWRITEBYTECODE="1", HOME=str(self.root / "home"), USERPROFILE=str(self.root / "home"), 
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(self.root / "gitconfig"), GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
@@ -283,14 +323,14 @@ class GoalFixture(unittest.TestCase):
         return self.ok("git", "-C", at or self.repo, *args)
 
     def end_everything(self):
-        for goal in (self.common / "devlyn-goals").glob("*/log.jsonl"):
-            for row in goal.read_bytes().splitlines():
-                with contextlib.suppress(ValueError, ProcessLookupError, PermissionError):
-                    fact = json.loads(row)
-                    if pid := fact.get("keeper") or fact.get("event") == "started" and fact.get("pid"):
-                        args = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True).stdout if os.name != "nt" else ""
-                        if str(self.root) in args:
-                            os.kill(pid, signal.SIGKILL)
+        """Also what no record names: a crash between a start and its record leaves a run of Codex behind its wrapper."""
+        for _ in range(10):
+            found = [pid for pid, row in (self.tool["processes"]() or {}).items() if str(self.root) in row[2]]
+            for pid in {one for pid in found for one in self.tool["family"](pid)}:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL)
+            if not found:
+                break
         self.assertFalse((self.root / "violations").exists(), "two live runs in one worktree")
 
     def script(self, **steps):
@@ -307,6 +347,14 @@ class GoalFixture(unittest.TestCase):
 
     def goal(self, name="g"):
         return self.tool["Goal"](self.common, name).read()
+
+    def told(self, *given, **broken):
+        """What `tell --json` answers in this process, where what it uses can be broken: its exit status and its rows."""
+        words = {"target": None, "words": None, "stop": False, "owner": None, "all": False, "ask": None, "note": None, "to": None, "json": True}
+        tell, out = self.tool["tell"], io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.dict(tell.__globals__, broken), contextlib.redirect_stdout(out), contextlib.chdir(self.repo):
+            code = tell(argparse.Namespace(**{**words, **dict(given)}))
+        return code, [json.loads(row) for row in out.getvalue().splitlines()]
 
     def state(self, name, goal="g"):
         return self.goal(goal).part(name).state
@@ -709,7 +757,7 @@ class Refusals(GoalFixture):
         self.assertFalse((self.common / "devlyn-goals/g/goal.json").exists())
         self.assertIn("is not one short name", self.plan(part("a"), part("a"), code=1))
         if os.name != "nt":
-            self.assertIn("one writer: grok cannot be started for parts, only claude and codex", self.plan(*TWO, by=Session(self, "grok")))
+            self.assertIn("one writer: omp cannot be started for parts, only claude, codex, grok, antigravity", self.plan(*TWO, by=Session(self, "omp")))
         self.assertIn("no goal is at work here", self.lead("tell", "--owner", "stop all", code=1))
 
         self.script(a=[{"hang": True}, {}])
@@ -748,6 +796,12 @@ class Refusals(GoalFixture):
             self.assertIn("has landed", self.lead(*words, code=1))
         self.assertIn("a has landed and stays as it is", self.plan(part("a", outcome="New."), part("b"), part("whole", "a", "b", lands=True)))
         self.assertEqual([len(self.calls(name)) for name in ("a", "b", "whole")], [1, 1, 1])
+        # Written down while it was on its way, and it landed first: on record, but whoever asks for the exit status hears that nobody does it.
+        goal = self.goal()
+        word = goal.say("order", "More.", "the user", "whole")["id"]
+        goal.record("returned", part="whole", ids=[word])
+        code, rows = self.told(("target", "whole"), ("words", "More."), order=lambda goal, name, *_: [self.tool["carried"](goal, name, word)])
+        self.assertEqual((code, [(row["result"], row["why"]) for row in rows]), (1, [("recorded", "landed")]))
 
 
 class TwoAtOnce(GoalFixture):
@@ -894,6 +948,194 @@ class Words(GoalFixture):
         roots = json.loads(re.search(r"writable_roots=(\[.*\])", " ".join(self.calls("a")[0]["argv"]))[1])
         self.assertEqual(roots, [str(self.common), own])
 
+    def test_grok_and_antigravity_build_are_ended_and_resumed(self):
+        for engine in ("grok", "antigravity"):
+            with self.subTest(engine):
+                goal, lead = engine[:4], Session(self, engine)
+                lead("begin", "--engine", engine)
+                name = f"{goal}-a"
+                self.script(**{name: [{"hang": True, "child": True}, {}]})
+                self.plan(part(name), part(f"{goal}-b"), part(f"{goal}-c", name, f"{goal}-b"), by=lead, id=goal)
+                self.at(name, 1)
+                self.assertIn("resumed with it, run 2", lead("tell", name, "Keep the charts."))
+                self.reaches(f"{goal}-c", "finished", goal)
+                calls = self.calls(name)
+                self.assertEqual([(call["engine"], call["talk"], call["cwd"], call["resumed"]) for call in calls],
+                                 [(calls[0]["engine"], calls[0]["talk"], calls[0]["cwd"], again) for again in (False, True)])
+                self.assertIn("Keep the charts.", calls[1]["prompt"])
+                self.assertEqual(self.goal(goal).part(name).accepted["text"], f"{name} done by run 2")
+
+    @POSIX_ONLY
+    def test_a_stop_says_what_the_keeper_wrote_last(self):
+        self.script(a=[{"hang": True}])
+        self.plan(*TWO)
+        self.at("a", 1)
+        stop, looks = self.tool["stop"], []
+        held = stop.__globals__["held"]
+
+        def late(path):  # The keeper writes its end and lets go between the look at the log and the look at the lock.
+            looks.append(path.parent.name)
+            if looks.count("a") > 2:  # Before the stop, to start what is due, and then to wait for its end.
+                self.until(lambda: not held(path), "the end of the keeper")
+            return held(path)
+        with mock.patch.dict(os.environ, self.env), mock.patch.dict(stop.__globals__, {"held": late}):
+            said, = stop(self.goal(), "a")
+        self.assertRegex(said["text"], r"^a: run ended \d\d:\d\d, work kept$")
+
+    @TELLS_SESSIONS_APART
+    def test_a_conversation_goes_on_with_the_login_it_was_begun_with(self):
+        mine, other = self.root / "login-1", self.root / "login-2"
+        mine.mkdir(), other.mkdir()
+        lead, app = (Session(self, "codex", CODEX_HOME=str(home)) for home in (mine, other))
+        lead("begin", "--engine", "codex")
+        self.script(a=[{"ask": "Which?"}, {"ask": "And now?"}, {}])
+        self.plan(*TWO, by=lead)
+        self.reaches("a", "stopped")
+        self.assertIn("a: resumed with it, run 2", app("tell", "a", "This one."))
+        self.reaches("a", "stopped")
+        shutil.rmtree(mine)  # Where the conversation was is gone: a new one begins with the login of now.
+        self.assertIn("a: resumed with it, run 3", app("tell", "a", "That one."))
+        self.reaches("a", "finished")
+        calls = self.calls("a")
+        self.assertEqual([(call["home"], call["resumed"]) for call in calls], [(str(mine), False), (str(mine), True), (str(other), False)])
+        self.assertEqual([fact["home"] for fact in self.facts("started", "a")], [str(mine), str(mine), str(other)])
+
+    @TELLS_SESSIONS_APART
+    def test_a_conversation_begun_with_the_default_login_goes_on_with_it(self):
+        other = self.root / "login-2"
+        other.mkdir()
+        lead, app = Session(self, "codex"), Session(self, "codex", CODEX_HOME=str(other))
+        lead("begin", "--engine", "codex")
+        self.script(a=[{"ask": "Which?"}, {"ask": "And now?"}, {}])
+        self.plan(*TWO, by=lead)
+        self.reaches("a", "stopped")
+        self.assertIn("a: resumed with it, run 2", app("tell", "a", "This one."))
+        self.reaches("a", "stopped")
+        # A record from before folders were kept does not say which: the environment stays as it is.
+        log = self.common / "devlyn-goals/g/log.jsonl"
+        rows = [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()]
+        log.write_text("".join(json.dumps({key: value for key, value in row.items() if key != "home"}) + "\n" for row in rows), encoding="utf-8")
+        talk = self.root / "talks" / (self.calls("a")[0]["talk"] + ".json")
+        talk.write_text(json.dumps({**json.loads(talk.read_text(encoding="utf-8")), "home": str(other)}), encoding="utf-8")
+        self.assertIn("a: resumed with it, run 3", app("tell", "a", "That one."))
+        self.reaches("a", "finished")
+        self.assertEqual([(call["home"], call["resumed"]) for call in self.calls("a")], [(None, False), (None, True), (str(other), True)])
+        self.assertEqual([row["home"] for row in rows if row["event"] == "started" and row["part"] == "a"], ["default", "default"])
+        self.assertEqual(self.facts("started", "a")[-1]["home"], str(other))
+
+    def test_an_engines_name_is_one_in_any_case(self):
+        self.assertIn("builder: you", self.lead("begin", "--engine", "Claude"))
+        self.assertEqual([entry["engine"] for entry in self.tool["entries"](self.common)], ["claude"])
+
+    def test_a_door_that_fails_before_its_engine_starts_costs_no_conversation(self):
+        broken, lead = self.root / "broken", Session(self, "grok")
+        lead("begin", "--engine", "grok")
+        self.script(a=[{"ask": "Which?"}, {}])
+        broken.touch()  # Until it is gone.
+        self.plan(*TWO, by=lead)
+        self.reaches("a", "stopped")
+        kind, text = self.cause("a")
+        self.assertEqual((kind, "inspect timed out" in text, self.calls("a")), ("failed", True, []))
+        self.assertIsNone(self.tool["described_part"](self.goal().part("a"))["run"]["conversation"])
+        broken.unlink()
+        self.assertIn("a: resumed with it, run 2", lead("tell", "a", "Go on."))
+        self.reaches("a", "stopped")
+        broken.write_text("once")
+        self.assertIn("a: resumed with it, run 4", lead("tell", "a", "This one."))
+        self.reaches("a", "finished")
+        first, second = self.calls("a")
+        self.assertEqual((first["resumed"], second["resumed"], second["talk"]), (False, True, first["talk"]))
+
+    @TELLS_SESSIONS_APART
+    def test_who_reviews_is_looked_up_with_the_login_the_run_has(self):
+        logins = {"login-1": ["gpt-6.9-astra", "gpt-6.10-astra"], "login-2": ["gpt-6.9-astra"]}
+        for name, models in logins.items():
+            (self.root / name).mkdir()
+            (self.root / name / "models_cache.json").write_text(json.dumps({"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "models": [
+                {"slug": slug, "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]} for slug in models]}), encoding="utf-8")
+        (self.repo / ".devlyn").mkdir(exist_ok=True)
+        (self.repo / ".devlyn/engines.json").write_text('{"reviewers": ["codex/astra/high"]}', encoding="utf-8")
+        lead, app = (Session(self, "codex", CODEX_HOME=str(self.root / name)) for name in logins)
+        lead("begin", "--engine", "codex")
+        self.script(a=[{"ask": "Which?"}, {}])
+        self.plan(*TWO, by=lead)
+        self.reaches("a", "stopped")
+        self.assertIn("a: resumed with it, run 2", app("tell", "a", "This one."))
+        self.reaches("a", "finished")
+        for call in self.calls("a"):
+            self.assertIn("review_with: codex/astra/high model gpt-6.10-astra", call["brief"])
+
+    def test_where_no_folder_was_written_down_or_it_is_another_engines_nothing_is_guessed(self):
+        conversation, here = self.tool["conversation"], str(self.root)
+        last, begun = {"attempt": 1}, {"attempt": 3, "again": ""}
+
+        def goes_on(engine, *facts):
+            part = mock.Mock(log=list(facts))
+            part.of = lambda event, attempt: next((fact for fact in reversed(facts) if (fact["event"], fact["attempt"]) == (event, attempt)), None)
+            return conversation(part, last, begun, engine)
+        ran = lambda attempt, engine, **more: {"event": "started", "attempt": attempt, "engine": engine, "talk": None, **more}
+        talk = lambda attempt, name: {"event": "talk", "attempt": attempt, "talk": name}
+        self.assertEqual(goes_on("codex", ran(1, "codex"), talk(1, "t1")), ("t1", None))  # A record from before folders were kept.
+        for home in (here, "default"):
+            self.assertEqual(goes_on("codex", ran(1, "codex", home=home), talk(1, "t1")), ("t1", home))
+        self.assertIsNone(goes_on("codex", ran(1, "codex", home=here + "/gone"), talk(1, "t1")))
+        # Codex was stopped before it named its conversation: the one before it is Grok's, and so is its folder.
+        self.assertIsNone(goes_on("codex", ran(1, "grok", talk="g1", home=here), ran(2, "codex", home=here)))
+
+    @TELLS_SESSIONS_APART
+    def test_a_login_folder_written_from_the_worktree_is_kept_whole(self):
+        lead = Session(self, "codex", CODEX_HOME="pool/one")
+        lead("begin", "--engine", "codex")
+        self.script(a=[{"ask": "Which?", "files": {}}, {}])
+        self.plan(*TWO, by=lead)
+        self.reaches("a", "stopped")
+        work = Path(self.calls("a")[0]["cwd"])
+        (work / "pool/one").mkdir(parents=True)
+        self.assertIn("a: resumed with it, run 2", lead("tell", "a", "This one."))
+        self.reaches("a", "finished")
+        self.assertEqual([(call["home"], call["resumed"]) for call in self.calls("a")], [("pool/one", False), ("pool/one", True)])
+        self.assertEqual([fact["home"] for fact in self.facts("started", "a")], [str(work / "pool/one")] * 2)
+
+    def test_what_failed_after_the_first_write_is_unknown_and_what_failed_before_it_refused(self):
+        self.script(a=[{"ask": "Which?"}])
+        for name in "ghi":
+            self.plan(*TWO, id=name)
+            self.reaches("a", "stopped", name)
+        save, platform = self.tool["save"], self.tool["shared"]("platform-support")
+
+        def full(*args, **more):
+            raise OSError(28, "No space left on device")
+
+        def said(*given, **broken):
+            code, rows = self.told(*given, **broken)
+            self.assertEqual(code, int(any(row["result"] in ("refused", "unknown") for row in rows)))
+            for row in rows:
+                self.assertEqual("No space left on device" in row["text"], row["result"] in ("refused", "unknown"), row)
+            return [(row["result"], row["part"]) for row in rows]
+        with mock.patch.object(os, "fsync", full):  # The words may be on disk.
+            self.assertEqual(said(("target", "g/a"), ("words", "This one.")), [("unknown", "a")])
+        self.assertEqual(said(("target", "g/a"), ("stop", True), launch=full), [("unknown", "a")])
+        self.assertEqual(said(("target", "g/"), ("stop", True), launch=full), [("unknown", None)])
+        self.assertEqual(said(("owner", "In red."), ("all", True), save=lambda path, value: full() if path.parent.name == "h" else save(path, value)),
+                         [("recorded", None), ("unknown", None), ("recorded", None)])
+        with mock.patch.dict(platform, {"file_lock": full}):  # Nothing was written.
+            self.assertEqual(said(("target", "g/a"), ("words", "This one.")), [("refused", "a")])
+
+    def test_what_became_of_words_can_be_read_as_data(self):
+        self.script(a=[{"hang": True}, {"hang": True}], b=[{"hang": True}] * 2)
+        self.plan(*TWO)
+        self.at("a", 1)
+        self.at("b", 1)
+        said = lambda *args, code=0: [(one["result"], one["part"], one["attempt"], one["why"]) for one in map(json.loads, self.lead("tell", "--json", *args, code=code).splitlines())]
+        self.assertEqual(said("a", "Keep the charts."), [("taken", "a", 2, None)])
+        self.assertEqual(said("whole", "In blue."), [("kept", "whole", None, "waits")])
+        self.assertEqual(said("--owner", "In red."), [("recorded", None, None, "yours")])
+        self.assertEqual(said("--note", "By the way.", "--to", "a"), [("recorded", "a", None, None)])
+        self.assertEqual(said("z", "Hello.", code=1), [("refused", "z", None, "unknown")])
+        self.assertEqual(said("a", "x" * 20001, code=1), [("refused", "a", None, "long")])
+        self.assertEqual(said("--stop", "a"), [("stopped", "a", 2, None)])
+        self.assertEqual(said("--stop", "g/"), [("stopped", "a", 2, None), ("stopped", "b", 1, None), ("stopped", "whole", None, None)])
+
     def test_a_conversation_that_cannot_be_resumed_goes_on_fresh_from_the_brief(self):
         self.script(a=[{"hang": True}, {}])
         self.plan(*TWO)
@@ -918,6 +1160,17 @@ class Words(GoalFixture):
         self.plan(part("x"), part("y"), part("end", "x", "y"), by=lead, id="h")
         self.reaches("x", "stopped", "h")
         self.assertEqual(self.goal("h").part("x").standing[1:3], ("limit", "You've hit your usage limit. Try again at 3:10 PM."))
+        for engine, words in (("grok", "You’ve reached your free Grok Build usage limit for now."), ("antigravity", "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h43m13s.")):
+            with self.subTest(engine):
+                lead, x, y = Session(self, engine), f"{engine}-x", f"{engine}-y"
+                lead("begin", "--engine", engine)
+                self.script(**{x: [{"limit": "rejected"}], y: [{"limit": "allowed"}]})
+                self.plan(part(x), part(y), part(f"{engine}-end", x, y), by=lead, id=engine)
+                self.reaches(x, "stopped", engine)
+                self.assertEqual((self.goal(engine).part(x).standing[1:3], len(self.calls(x))), (("limit", words), 1))
+                if engine == "antigravity":
+                    self.reaches(y, "stopped", engine)
+                    self.assertEqual((self.goal(engine).part(y).standing[1], len(self.calls(y))), ("ended", 2))
 
     def test_a_note_and_a_file_of_another_part_reach_the_briefs(self):
         self.script(a=[{"note": ["b", "Names are cut at 255 bytes."], "files": {"a.txt": "a\n", "free.txt": "a\n", "b.txt": "from a\n"}}],
