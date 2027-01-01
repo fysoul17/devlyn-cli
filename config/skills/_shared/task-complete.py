@@ -466,6 +466,13 @@ def managed_removal_gate(receipt, path, *, registration=None, begin=True):
     return registration
 
 
+def rejoin_flags(receipt):
+    """An open rejoin is answered with another acceptance, so its resume names where that one is written."""
+    if receipt.get('rejoin') and (receipt.get('acceptance') or {}).get('kind') == 'direct':
+        return ['--acceptance', str(Path(receipt['worktree']) / '.devlyn/acceptance.json')]
+    return []
+
+
 def receipt_resume(action, path, receipt=None, *, flags=()):
     receipt = read_json(Path(path)) if receipt is None else receipt
     require(isinstance(receipt, dict) and isinstance(receipt.get('storage', {}), dict)
@@ -473,7 +480,7 @@ def receipt_resume(action, path, receipt=None, *, flags=()):
             f'invalid receipt operation binding: {path}; repair the retained receipt before resuming')
     operation = receipt.get('storage', {}).get('request', {}).get('operation_id')
     return shlex.join([sys.executable, str(Path(__file__).resolve()), action, '--receipt', str(path),
-                       *(['--operation-id', operation] if operation else []), *flags])
+                       *(['--operation-id', operation] if operation else []), *(rejoin_flags(receipt) if action == 'complete' else []), *flags])
 
 
 def storage_resume(path, *, for_removal=False):
@@ -1040,13 +1047,22 @@ def refuse_retired_pipeline(receipt, path, supplied, local, flags):
            "resumes with this helper."))
 
 
+BINDING = ("acceptance", "acceptance_digest", "source_sha", "publish_sha", "files", "recovery_ref", "bound")
+
+
+def binding_root(receipt, path):
+    return path.parent / receipt.get("bound", "")
+
+
 def bind_acceptance(receipt, path, supplied):
     work = Path(receipt["worktree"])
-    if receipt.get("acceptance"):
-        if supplied:
-            require(file_record(Path(supplied))["sha256"] == receipt["acceptance_digest"], "acceptance changed; resume with the original acceptance")
-        verify_files(path.parent / "custody", receipt["files"])
-        return
+    held = receipt if receipt.get("acceptance") else None
+    if held:
+        changed = supplied and file_record(Path(supplied))["sha256"] != receipt["acceptance_digest"]
+        require(not changed or receipt.get("rejoin"), "acceptance changed; resume with the original acceptance")
+        if not changed:
+            verify_files(binding_root(receipt, path) / "custody", receipt["files"])
+            return
     require(supplied, "first completion requires explicit root acceptance")
     named = Path(supplied).absolute()
     acceptance_path = named.parent.resolve() / named.name  # Its directory's real path, as allocate names the worktree.
@@ -1058,6 +1074,11 @@ def bind_acceptance(receipt, path, supplied):
     require(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40,64}", sha), "acceptance must name an exact commit")
     require(gref(receipt, "rev-parse", sha+"^{commit}") == sha, "source is not a commit")
     gref(receipt, "merge-base", "--is-ancestor", receipt["baseline"], sha)
+    if held:
+        require(acceptance.get("kind") == held["acceptance"]["kind"] == "direct", "a rejoin takes another direct acceptance, with its checks, of a directly accepted task")
+        inspect_workspace(dict(receipt, publish_sha=sha))
+        for commit in (held["publish_sha"], receipt["rejoin"]["base"]):
+            require(not gref(receipt, "rev-list", "-n", "1", commit, "^"+sha), f"{sha} does not hold {commit}: merge the rejoin's base into the task branch, never rewrite it, then check and accept that commit")
     # A failed loop result is never published, so its checkout stays as the executor left it (as in attach).
     failed = acceptance.get("kind") == "loop" and acceptance.get("verdict") == "FAILED"
     require(ref_sha(receipt, "refs/heads/"+receipt["branch"]) == sha and (failed or git(work, "rev-parse", "HEAD") == sha),
@@ -1078,17 +1099,24 @@ def bind_acceptance(receipt, path, supplied):
     else:
         raise CompletionError("acceptance kind must be direct|loop")
     files = snapshot_files(work, paths)
-    destination = safe_path(path.parent, "custody")
+    root, recovery_ref, renewed = path.parent, receipt["recovery_ref"], {}
+    if held:
+        # Beside the earlier binding, which stays whole: the one receipt write below replaces it.
+        renewed = {"bound": "rejoined-" + sha, "earlier": {key: held.get(key, "") for key in BINDING}}
+        root, recovery_ref = path.parent / renewed["bound"], recovery_ref.removesuffix("." + held["publish_sha"]) + "." + sha
+        root.mkdir(exist_ok=True)
+    destination = safe_path(root, "custody")
     if destination.exists():
         # An unbound copy is never authoritative; retain it like an orphan staging directory.
         require(destination.is_dir(), "custody is not a directory; retain and inspect")
         destination.rename(path.parent / (".custody-" + uuid.uuid4().hex))
     custody(work, destination, files)
-    recovery = ref_sha(receipt, receipt["recovery_ref"])
+    recovery = ref_sha(receipt, recovery_ref)
     require(recovery in {None, sha}, "recovery ref changed")
     if recovery is None:
-        gref(receipt, "update-ref", receipt["recovery_ref"], sha, "0"*len(sha))
-    receipt.update(acceptance=acceptance, acceptance_digest=file_record(acceptance_path)["sha256"], source_sha=sha, publish_sha=sha, files=files)
+        gref(receipt, "update-ref", recovery_ref, sha, "0"*len(sha))
+    receipt.pop("rejoin", None)
+    receipt.update(renewed, recovery_ref=recovery_ref, acceptance=acceptance, acceptance_digest=file_record(acceptance_path)["sha256"], source_sha=sha, publish_sha=sha, files=files)
     if acceptance.get("verdict") == "FAILED":
         # Failed results keep custody and a recovery ref, but never become a frontier or a publishable product.
         receipt["product"] = "FAILED"
@@ -1165,7 +1193,16 @@ def repo_policy(receipt, *, allocating=False):
 def remote_base(receipt):
     # Never write FETCH_HEAD: a concurrent `git pull` in the anchor would merge ours.
     tracking = "refs/remotes/" + receipt["remote"] + "/" + receipt["base"]
-    gref(receipt, "fetch", "--no-tags", "--no-write-fetch-head", receipt["remote"], "+refs/heads/" + receipt["base"] + ":" + tracking)
+    for attempt in range(5):
+        try:
+            command(["git", "--git-dir", receipt["common_gitdir"], "fetch", "--no-tags", "--no-write-fetch-head", receipt["remote"],
+                     "+refs/heads/" + receipt["base"] + ":" + tracking], env={**os.environ, "LC_ALL": "C"})
+            break
+        except CompletionError as error:
+            # Of two processes fetching at once, Git fails the one that finds the ref moved or held by the other.
+            if attempt == 4 or not re.search("incorrect old value|cannot lock ref", str(error)):
+                raise
+            time.sleep(attempt / 2)
     return gref(receipt, "rev-parse", "--verify", tracking)
 
 
@@ -1175,10 +1212,35 @@ def remote_head(receipt, branch):
     return rows[0].split()[0] if rows else None
 
 
+def examine(receipt, base):
+    """What the task's worker owes before the accepted commit and this base may be joined, if anything: Git cannot join
+    them, or both changed a file and nobody checked that join. Only a directly accepted task has a worker for the latter."""
+    sha, bring_in = receipt["publish_sha"], shared("bring-in")
+    git = bring_in["Git"](receipt["common_gitdir"])
+    try:
+        both = bring_in["changed_on_both"](git, sha, base) if receipt["acceptance"]["kind"] == "direct" else set()
+        able = bring_in["parse_git_version"](git.text("--version")) >= (2, 38)
+        tree, paths = bring_in["joined_tree"](git, base, sha) if able else (None, [])
+    except bring_in["Refused"] as error:
+        raise CompletionError(f"cannot join {sha} to {base}: {error}") from error
+    conflict = tree is None and (able or bool(both))  # A Git that cannot join them cannot rule a conflict out either.
+    # Where one side has a file and the other a directory, Git names the file after the commit it came from.
+    files = sorted(both | {name.removesuffix("~" + base).removesuffix("~" + sha) for name in paths})
+    return {"base": base, "files": files, "conflict": conflict} if files or conflict else None
+
+
 def validate_pr(receipt, pr, *, allow_closed=False):
+    earlier = receipt.get("earlier") or {}
+    if pr["state"] == "MERGED":
+        receipt.pop("rejoin", None)  # Delivered: no other acceptance replaces this one.
+    if pr["state"] == "MERGED" and pr["headRefOid"] == earlier.get("publish_sha"):
+        # Merged as it was before its rejoin: that binding is the delivered one.
+        receipt["not_accepted"] = receipt["publish_sha"] + ": the PR was merged without it; deliver it as a new change"
+        receipt.update(receipt.pop("earlier"))
     owner, name = receipt["repository"].split("/")
     require(pr["url"].lower() == f"https://github.com/{receipt['repository']}/pull/{pr['number']}".lower(), "PR repository mismatch")
-    require(pr["headRefName"] == receipt["branch"] and pr["baseRefName"] == receipt["base"] and pr["headRefOid"] == receipt["publish_sha"], "PR head/base/commit changed")
+    require(pr["headRefName"] == receipt["branch"] and pr["baseRefName"] == receipt["base"]
+            and pr["headRefOid"] in {receipt["publish_sha"], earlier.get("publish_sha")}, "PR head/base/commit changed")
     require(not pr["isCrossRepository"] and pr["headRepository"]["name"].lower() == name.lower() and pr["headRepositoryOwner"]["login"].lower() == owner.lower(), "PR head repository differs")
     require(pr["state"] in ({"OPEN", "MERGED", "CLOSED"} if allow_closed else {"OPEN", "MERGED"}),
             "PR is closed without merge; retain task")
@@ -1424,8 +1486,9 @@ def clean_scratch_command(args):
 def verify_custody(receipt, path):
     require(ref_sha(receipt, receipt['recovery_ref']) == receipt['publish_sha'],
             'recovery reachability changed; retain resources')
-    verify_files(path.parent / 'custody', receipt['files'])
-    require(read_json(path.parent / 'manifest.json') == receipt['files'], 'custody manifest changed')
+    root = binding_root(receipt, path)
+    verify_files(root / 'custody', receipt['files'])
+    require(read_json(root / 'manifest.json') == receipt['files'], 'custody manifest changed')
 
 
 def preserve_records(receipt, path, work):
@@ -1596,6 +1659,12 @@ def verify_delivery(receipt, path, pr):
     gref(receipt, "merge-base", "--is-ancestor", receipt["source_sha"], sha)
     # The base was fetched through the remote's name, so that name must still bind the receipt's repository.
     require(remote_url(receipt) == receipt["remote_url"], "remote changed during the delivery checks; retain resources")
+    if pr and (receipt.get("acceptance") or {}).get("kind") == "direct" and policy(receipt, receipt.get("mode_override")) == "auto":
+        # GitHub joined the task to the base as it was by then, which can be another one than complete examined.
+        unchecked = examine(receipt, gref(receipt, "rev-parse", pr["mergeCommit"]["oid"] + "^1"))
+        if unchecked:
+            receipt["landed_on"] = {"base": unchecked["base"], "files": unchecked["files"]}
+            atomic_json(path, receipt)
 
 
 def remove_delivered(receipt, path, *, warnings=None, anchor=None):
@@ -1742,7 +1811,8 @@ def completion_result(receipt, path, status, *, warnings=None):
             "delivery_status": status, "receipt": str(path), "pr": receipt.get("pr_url"), "resume": resume,
             "acceptance": (receipt.get("acceptance") or {}).get("kind"), "product_verdict_unchanged": True,
             "scratch_path": str(path.parent / "scratch") if "scratch_identity" in receipt else None,
-            "scratch_cleanup": scratch, "workspace_cleanup": receipt.get("workspace_cleanup")}
+            "scratch_cleanup": scratch, "workspace_cleanup": receipt.get("workspace_cleanup"),
+            **{key: receipt[key] for key in ("landed_on", "not_accepted") if receipt.get(key)}}
 
 
 def cleanup_delivered(receipt, path, pr, *, warnings=None):
@@ -1860,7 +1930,7 @@ def complete(args, *, warnings=None):
             atomic_json(path, receipt)
         require(remote_url(receipt) == receipt["remote_url"], "remote URL changed since allocation")
         if receipt.get("status") == "COMPLETE":
-            verify_files(path.parent / "custody", receipt["files"])
+            verify_files(binding_root(receipt, path) / "custody", receipt["files"])
             if receipt["linked"]:
                 try:
                     prune_named_parents(receipt)
@@ -1897,9 +1967,9 @@ def complete(args, *, warnings=None):
             actual = remote_head(receipt, receipt["branch"])
             inspect_workspace(receipt)
             verify_files(Path(receipt["worktree"]), receipt["files"])
-            require(actual in {None, receipt["publish_sha"]}, "remote task head changed; refusing to overwrite or merge")
+            require(actual in {None, receipt["publish_sha"], receipt.get("earlier", {}).get("publish_sha")}, "remote task head changed; refusing to overwrite or merge")
             require(actual is not None or (not pr and not receipt.get("pushed")), "published task ref disappeared; retain and inspect")
-            if actual is None:
+            if actual != receipt["publish_sha"]:
                 gref(receipt, "push", receipt["remote"], receipt["publish_sha"]+":refs/heads/"+receipt["branch"])
             receipt["pushed"] = True
             atomic_json(path, receipt)
@@ -1909,6 +1979,16 @@ def complete(args, *, warnings=None):
                 require(len(prs) == 1, "created PR could not be reconciled; resume from receipt")
                 pr = prs[0]
                 validate_pr(receipt, pr)
+            elif receipt.get("earlier"):
+                # GitHub shows a pushed head some seconds later; until then the PR's merge state is the earlier head's.
+                for attempt in range(10):
+                    pr = json.loads(gh(receipt, "pr", "view", str(pr["number"]), "--json", PR_FIELDS))
+                    validate_pr(receipt, pr)
+                    if pr["headRefOid"] == receipt["publish_sha"]:
+                        break
+                    time.sleep(2)
+                require(pr["headRefOid"] == receipt["publish_sha"], "GitHub still shows the PR's earlier head")
+                receipt.pop("earlier", None)
         if pr:
             receipt.update(pr_number=pr["number"], pr_url=pr["url"])
             atomic_json(path, receipt)
@@ -1929,6 +2009,12 @@ def complete(args, *, warnings=None):
                 if not info["mergeCommitAllowed"]:
                     refused = "repository disallows merge commits"
                 else:
+                    rejoin = examine(receipt, remote_base(receipt))
+                    if rejoin:
+                        receipt["rejoin"] = rejoin
+                        atomic_json(path, receipt)
+                        return dict(result("PR"), rejoin=rejoin)
+                    receipt.pop("rejoin", None)
                     owner, name = receipt["repository"].split("/")
                     auto_allowed = json.loads(command([
                         "gh", "api", "graphql", "--hostname", "github.com", "-f",
@@ -2032,7 +2118,11 @@ def main():
                 '--receipt', result['receipt'], *(['--operation-id', args.operation_id] if args.operation_id else []),
                 *(['--for-removal'] if args.for_removal else [])])
         if args.action in {"complete", "clean-scratch"} and not result.get("resume"):
-            result["resume"] = shlex.join([sys.executable, str(Path(__file__).resolve()), args.action, "--receipt", result["receipt"], *(["--operation-id", args.operation_id] if getattr(args, "operation_id", None) else []), *(["--writers-stopped"] if args.writers_stopped else [])])
+            try:
+                answer = rejoin_flags(read_json(Path(result["receipt"]))) if args.action == "complete" else []
+            except (CompletionError, OSError, ValueError, KeyError):
+                answer = []
+            result["resume"] = shlex.join([sys.executable, str(Path(__file__).resolve()), args.action, "--receipt", result["receipt"], *(["--operation-id", args.operation_id] if getattr(args, "operation_id", None) else []), *answer, *(["--writers-stopped"] if args.writers_stopped else [])])
         print(json.dumps(result, sort_keys=True))
         return 1
 
@@ -2087,6 +2177,10 @@ elif a[:2] == ['pr', 'view']:
     fields = a[4]
     assert a[3:] == ['--json', fields, '--repo', 'github.com/test/project']
     assert fields in ('mergeStateStatus', 'number,url,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,state,mergedAt,mergeCommit,autoMergeRequest')
+    if fields != 'mergeStateStatus' and pr['state'] == 'OPEN':  # GitHub shows a pushed head only some views later.
+        if d.get('head_lag'): d['head_lag'] -= 1
+        else: pr['headRefOid'] = remote('refs/heads/'+pr['headRefName']) or pr['headRefOid']
+        save()
     if fields == 'mergeStateStatus':
         if d.get('merge_state_error'):
             print('merge state read failed',file=sys.stderr); sys.exit(1)
@@ -2110,6 +2204,8 @@ elif a[:2] == ['pr', 'merge']:
     assert sha == remote('refs/heads/'+pr['headRefName'])
     d['merges'] = d.get('merges',0)+1
     d.setdefault('merge_calls', []).append(a)
+    if d.get('base_races'):  # Somebody else lands between the look at the base and GitHub's merge.
+        subprocess.check_call([os.environ['REAL_GIT'],'--git-dir',d['bare'],'update-ref','refs/heads/main',d['base_races'].pop(0)])
     state = d.get('merge_state', 'BLOCKED' if d.get('pending') else 'CLEAN')
     immediately_mergeable = state in {'CLEAN', 'HAS_HOOKS', 'UNSTABLE'}
     if auto and not immediately_mergeable and not d.get('auto_allowed',True):
@@ -2485,9 +2581,9 @@ class CompletionTests(unittest.TestCase):
         self.receipt.write_text(json.dumps(receipt), encoding="utf-8")
         self.task = self.work
 
-    def merge_pr(self):
+    def merge_pr(self, number=1):
         self.configure(pending=False)
-        self.run_cmd(["gh", "pr", "merge", "1", "--auto", "--merge", "--match-head-commit", self.sha, "--repo", "github.com/test/project"])
+        self.run_cmd(["gh", "pr", "merge", str(number), "--auto", "--merge", "--match-head-commit", self.sha, "--repo", "github.com/test/project"])
 
     def anchor_state(self, work=None):
         work = work or self.work
@@ -3164,7 +3260,7 @@ ctypes.CDLL(None).pthread_exit(None)
             with self.assertRaisesRegex(CompletionError, "cannot parse mount table"):
                 scratch_mounts()
 
-    def accept(self, *, unchanged=False):
+    def accept(self, *, unchanged=False, task="fixture"):
         if not unchanged:
             (self.task / "product").write_text("accepted\n", encoding="utf-8")
             self.g("add", "product", work=self.task)
@@ -3173,7 +3269,7 @@ ctypes.CDLL(None).pthread_exit(None)
         evidence = self.task / ".devlyn"
         evidence.mkdir(exist_ok=True)
         (evidence / "checks.txt").write_text("actual fixture check: accepted bytes\n", encoding="utf-8")
-        a = {"kind": "direct", "task": "fixture", "source_sha": self.sha,
+        a = {"kind": "direct", "task": task, "source_sha": self.sha,
              "checks": [{"command": "fixture byte assertion", "evidence": ".devlyn/checks.txt"}]}
         self.assertEqual((self.task / "product").read_text(encoding="utf-8"), "baseline\n" if unchanged else "accepted\n")
         self.acceptance = evidence / "acceptance.json"
@@ -4678,7 +4774,7 @@ ctypes.CDLL(None).pthread_exit(None)
         args = [sys.executable, str(Path(__file__).resolve()), "complete", "--receipt", str(self.receipt), "--acceptance", str(self.acceptance), "--mode", "auto"]
         procs = [subprocess.Popen(args, cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8") for _ in range(2)]
         for proc in procs:
-            out, err = proc.communicate(timeout=30)
+            out, err = proc.communicate(timeout=300)  # Only against a hang: a loaded machine takes its time.
             self.assertEqual(proc.returncode, 0, out+err)
         d = json.loads(self.data.read_text(encoding="utf-8"))
         self.assertEqual((d["pushs"], d["creates"], d["merges"]), (1,1,1))
@@ -4880,6 +4976,260 @@ ctypes.CDLL(None).pthread_exit(None)
         self.assertEqual(result["status"], "PR")
         self.assertIn("merge attempt refused", result["merge_refused"])
         self.assertEqual(json.loads(self.data.read_text(encoding="utf-8"))["merges"], 1)
+
+    def base_git(self, *args):
+        return self.run_cmd([self.env["REAL_GIT"], "--git-dir", str(self.bare), *args]).stdout.strip()
+
+    def side(self, parent, changes, *, work=None):
+        """A commit on parent made without a checkout: path -> text, (mode, text or gitlink), or None to delete."""
+        git = [self.env["REAL_GIT"], "-C", str(work or self.work)]
+        env = {**self.env, "GIT_INDEX_FILE": str(self.root / "side-index")}
+        def run(*args, data=None):
+            return subprocess.run([*git, *args], env=env, input=data, capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
+        run("read-tree", parent)
+        run("config", "core.ignorecase", "false")
+        for path, entry in changes.items():
+            mode, text = entry if isinstance(entry, tuple) else ("100644", entry)
+            if text is None:
+                run("update-index", "--force-remove", "--", path)
+            else:
+                blob = text if mode == "160000" else run("hash-object", "-w", "--stdin", data=text)
+                run("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
+        return run("commit-tree", run("write-tree"), "-p", parent, "-m", "somebody else: " + ", ".join(changes))
+
+    def others(self, *changes):
+        """Commits somebody else makes one after another on the base as it is now, in the remote but not on the base yet."""
+        commits, parent = [], self.base_git("rev-parse", "refs/heads/main")
+        for change in changes:
+            parent = self.side(parent, change, work=self.bare)
+            commits.append(parent)
+        return commits
+
+    def move_base(self, change):
+        self.base_git("update-ref", "refs/heads/main", self.others(change)[0])
+        return self.base_git("rev-parse", "refs/heads/main")
+
+    def server(self):
+        return json.loads(self.data.read_text(encoding="utf-8"))
+
+    def test_a_join_is_owed_to_the_worker_when_both_sides_changed_a_file_or_conflict(self):
+        # Prediction: apart and unmoved bases owe nothing; a file both sides changed, in any way and under any spelling, or a
+        # conflict Git finds elsewhere, even without naming a path, is owed with its files and whether it conflicts.
+        from unittest.mock import patch
+        lines = [f"line {number}\n" for number in range(12)]
+        first, last, both = ("".join([*lines[:at], "changed by " + who + "\n", *lines[at + 1:]]) for at, who in ((0, "ours"), (11, "theirs"), (0, "theirs")))
+        link, other, third = ("160000", "1" * 40), ("160000", "2" * 40), ("160000", "3" * 40)
+        root = self.side(self.g("rev-parse", "main"), {"a": "".join(lines), "b": "b\n", "dir/x": "".join(lines) + "x\n", "dir/y": "".join(lines) + "y\n",
+                                                       "sub": link, "한글": "".join(lines)})
+        split = {"dir/x": None, "dir/y": None, "one/x": "".join(lines) + "x\n", "two/y": "".join(lines) + "y\n"}
+        moved = {"dir/x": None, "dir/y": None, "new/x": "".join(lines) + "x\n", "new/y": "".join(lines) + "y\n"}
+        for name, ours, theirs, files, conflict in (
+                ("base unmoved", {"a": first}, None, None, None),
+                ("apart", {"a": first}, {"b": "theirs\n"}, None, None),
+                ("apart, one side renames", {"a": None, "c": first}, {"b": "theirs\n"}, None, None),
+                ("apart, one side moves the submodule", {"sub": other}, {"b": "theirs\n"}, None, None),
+                ("touching", {"a": first}, {"a": last}, ["a"], False),
+                ("touching, the same change", {"a": first}, {"a": first, "b": "theirs\n"}, ["a"], False),
+                ("touching, a name outside ASCII", {"한글": first}, {"한글": last}, ["한글"], False),
+                ("conflict", {"a": first}, {"a": both}, ["a"], True),
+                ("renamed here, changed there", {"a": None, "c": "".join(lines)}, {"a": last}, ["a"], False),
+                ("changed here, renamed there", {"a": first}, {"a": None, "c": "".join(lines)}, ["a"], False),
+                ("deleted here, changed there", {"a": None}, {"a": last}, ["a"], True),
+                ("changed here, deleted there", {"a": first}, {"a": None}, ["a"], True),
+                ("case-only rename", {"a": None, "A": "".join(lines)}, {"a": last}, ["A", "a"], False),
+                ("two names one disk cannot hold", {"Read": "ours\n"}, {"READ": "theirs\n"}, ["READ", "Read"], False),
+                ("submodule moved on both sides", {"sub": other}, {"sub": third}, ["sub"], True),
+                ("mode here, text there", {"a": ("100755", "".join(lines))}, {"a": last}, ["a"], False),
+                ("a file here, a directory there", {"d": "ours\n"}, {"d/x": "theirs\n"}, ["d"], True),
+                ("a directory renamed here, a file added to it there", moved, {"dir/z": "theirs\n"}, ["new/z"], True),
+                ("a directory split here, a file added to it there", split, {"dir/z": "theirs\n"}, [], True)):
+            with self.subTest(name=name):
+                sha, base = self.side(root, ours), self.side(root, theirs) if theirs else root
+                receipt = {"common_gitdir": self.g("rev-parse", "--absolute-git-dir"), "publish_sha": sha, "acceptance": {"kind": "direct"}}
+                drained = dict(receipt, acceptance={"kind": "loop"})
+                with patch.dict(os.environ, self.env):
+                    rejoin, drain = examine(receipt, base), examine(drained, base)
+                    with patch.dict(shared("bring-in"), parse_git_version=lambda version: (2, 34)):
+                        old_git, old_drained = examine(receipt, base), examine(drained, base)
+                # A task without a worker lands whatever Git joins; a Git that cannot join reports a shared file as in conflict.
+                self.assertEqual((bool(drain), old_drained), (bool(conflict), None))
+                shares = bool(files) and not name.startswith(("a file here", "a directory"))
+                self.assertEqual(old_git and old_git["conflict"], shares or None)
+                if files is None:
+                    self.assertIsNone(rejoin)
+                else:
+                    self.assertEqual({key: value for key, value in rejoin.items() if key != "files"}, {"base": base, "conflict": conflict})
+                    self.assertLessEqual(set(files), set(rejoin["files"]))
+                    if not conflict:
+                        self.assertEqual(rejoin["files"], files)
+        # Two common ancestors: each side holds what the other brought earlier, so neither changed a file of the other.
+        ours, theirs = self.side(root, {"a": first}), self.side(root, {"b": "theirs\n"})
+        join = self.g("merge-tree", "--write-tree", ours, theirs)
+        sha, base = (self.side(self.g("commit-tree", join, "-p", one, "-p", two, "-m", "join"), change)
+                     for one, two, change in ((ours, theirs, {"c": "ours\n"}), (theirs, ours, {"d": "theirs\n"})))
+        with patch.dict(os.environ, self.env):
+            self.assertIsNone(examine(dict(receipt, publish_sha=sha), base))
+
+    def test_a_base_that_changed_the_same_file_asks_for_a_rejoin_and_its_new_acceptance_lands(self):
+        # Prediction: no merge is asked for; the result is PR with the base, files and conflict, also on a resume, whose command
+        # names the next acceptance. The same receipt takes the acceptance of a commit that holds both, moves the branch and its
+        # PR forward by a plain push and lands it. Before: GitHub joined the two unchecked.
+        for case, conflict in (("touching", False), ("conflict", True)):
+            with self.subTest(case=case):
+                self.allocate(case); self.accept(task=case)
+                named, first = self.acceptance.read_text(encoding="utf-8"), self.sha
+                base = self.move_base({"product": "theirs\n"} if conflict else {"product": "accepted\n", "elsewhere": case})
+                merges = self.server().get("merges", 0)
+                result, _ = self.complete("--writers-stopped")
+                for _ in range(1 if conflict else 2):
+                    self.assertEqual((result["status"], result["rejoin"]), ("PR", {"base": base, "files": ["product"], "conflict": conflict}))
+                    self.assertIn(shlex.join(["--acceptance", str(self.acceptance)]), result["resume"])
+                    result, _ = self.cli(*shlex.split(result["resume"])[2:])
+                self.assertEqual(self.server().get("merges", 0), merges)
+                def accept():
+                    self.sha = self.g("rev-parse", "HEAD", work=self.task)
+                    self.acceptance.write_text(named.replace(first, self.sha), encoding="utf-8")
+                if not conflict:
+                    bound = self.receipt.read_bytes()
+                    def refused(reason):
+                        answer, _ = self.cli(*shlex.split(result["resume"])[2:], success=False)
+                        self.assertEqual((answer["status"], answer["resume"]), ("BLOCKED", result["resume"]))
+                        self.assertIn(reason, answer["reason"])
+                        self.assertEqual(self.receipt.read_bytes(), bound)
+                        self.g("reset", "-q", "--hard", first, work=self.task)
+                    # A commit that does not hold the base, or the accepted commit, is no answer to the rejoin.
+                    self.g("commit", "-q", "--allow-empty", "-m", "more", work=self.task); accept(); refused(base)
+                    self.g("reset", "-q", "--hard", base, work=self.task); accept(); refused(first)
+                    # Nothing weaker than the first acceptance passes: not another kind, without checks or in another name.
+                    for weaker in ({"kind": "loop", "verdict": "ACCEPTED", "evidence": []}, {"checks": []}, {"task": "another"}):
+                        self.run_cmd(["git", "-C", str(self.task), "merge", "-q", "-m", "join main", base]); accept()
+                        self.acceptance.write_text(json.dumps({**json.loads(self.acceptance.read_text(encoding="utf-8")), **weaker}), encoding="utf-8")
+                        refused("acceptance")
+                merged = self.run_cmd(["git", "-C", str(self.task), "merge", "-q", "-m", "join main", base], success=False)
+                self.assertEqual(merged.returncode, int(conflict))
+                (self.task / "product").write_text("both\n", encoding="utf-8")
+                self.g("add", "product", work=self.task); self.g("commit", "-qm", "join main", *([] if conflict else ["--amend"]), work=self.task)
+                accept()
+                self.configure(head_lag=2)
+                result, _ = self.cli(*shlex.split(result["resume"])[2:])
+                self.assertEqual((result["status"], "landed_on" in result), ("COMPLETE", False), result)
+                self.assertEqual(self.base_git("log", "-1", "--format=%P", "refs/heads/main").split(), [base, self.sha])
+                receipt = read_json(self.receipt)
+                self.assertEqual((receipt["publish_sha"], self.g("rev-parse", receipt["recovery_ref"])), (self.sha, self.sha))
+                self.assertEqual((self.server()["creates"], {"rejoin", "earlier"} & receipt.keys()), (len(self.server()["prs"]), set()))
+                self.assertFalse(self.task.exists())
+                self.move_base({"product": "baseline\n"})
+
+    def test_a_base_that_moved_again_before_github_merged_is_named(self):
+        # Prediction: GitHub joins whatever the base is by then. Moved apart after the look, the task is COMPLETE as always; moved
+        # on the same file, by a race or while an auto-merge waited for its checks, COMPLETE names that base and the file.
+        for case, change, files in (("apart", {"elsewhere": "theirs\n"}, None), ("raced", {"product": "accepted\n", "elsewhere": "raced\n"}, ["product"]),
+                                    ("waited", {"product": "accepted\n", "elsewhere": "waited\n"}, ["product"])):
+            with self.subTest(case=case):
+                self.allocate(case); self.accept(task=case)
+                moved = self.others(change)[0]
+                if case == "waited":
+                    self.configure(pending=True)
+                    self.assertEqual(self.complete("--writers-stopped")[0]["status"], "PENDING")
+                    self.base_git("update-ref", "refs/heads/main", moved)
+                    self.merge_pr(len(self.server()["prs"]))
+                else:
+                    self.configure(base_races=[moved])
+                result, _ = self.complete("--writers-stopped")
+                self.assertEqual((result["status"], result.get("landed_on")), ("COMPLETE", files and {"base": moved, "files": files}))
+                self.move_base({"product": "baseline\n"})
+
+    def test_a_pr_merged_as_it_was_while_its_rejoin_was_prepared_completes_as_merged(self):
+        # Prediction: whenever the earlier head is merged, before the new acceptance is handed in, after a crash between its
+        # custody and the receipt, or after it is bound, where the next allocation settles it too, the delivery is the earlier
+        # one, on its own custody and recovery ref; the answer says the later commit is not in it, and its tree is kept.
+        from unittest.mock import patch
+        for case in ("before", "crashed", "reconciled"):
+            with self.subTest(case=case):
+                self.allocate(case); self.accept(task=case)
+                first, base = self.sha, self.move_base({"product": "accepted\n", "elsewhere": case})
+                self.assertIn("rejoin", self.complete("--writers-stopped")[0])
+                self.run_cmd(["git", "-C", str(self.task), "merge", "-q", "-m", "join main", base])
+                joined, before = self.g("rev-parse", "HEAD", work=self.task), self.receipt.read_bytes()
+                self.acceptance.write_text(self.acceptance.read_text(encoding="utf-8").replace(first, joined), encoding="utf-8")
+                if case != "before":
+                    accepted, _ = self.cli("accept", "--receipt", self.receipt, "--acceptance", self.acceptance)
+                    self.assertEqual((accepted["status"], accepted["source_sha"]), ("ACCEPTED", joined))
+                if case == "crashed":
+                    self.receipt.write_bytes(before)
+                self.sha = first
+                self.merge_pr(len(self.server()["prs"]))
+                receipt, task = self.receipt, self.task
+                if case == "reconciled":
+                    self.assertIn("local task ref changed", self.allocate("next")["reconciled"][0]["reason"])
+                    self.receipt, self.task = receipt, task
+                    self.assertEqual(read_json(receipt).get("landed_on", {}).get("files"), ["product"])  # Kept though its cleanup failed.
+                result, _ = self.complete("--writers-stopped", acceptance=case == "before")
+                self.assertEqual((result["status"], result["delivery_status"], result["landed_on"]["files"]), ("CLEANUP_PENDING", "COMPLETE", ["product"]), result)
+                self.assertNotIn("--acceptance", result["resume"])
+                # Delivered, the receipt takes no other acceptance any more.
+                self.assertIn("acceptance changed", self.cli("accept", "--receipt", receipt, "--acceptance", self.acceptance, success=False)[0]["reason"])
+                self.assertIn("local task ref changed", result["workspace_cleanup"]["reason"])
+                self.assertEqual(result.get("not_accepted", "").partition(":")[0], "" if case == "crashed" else joined)
+                saved = read_json(receipt)
+                self.assertEqual((saved["publish_sha"], self.g("rev-parse", saved["recovery_ref"]), self.g("rev-parse", "task/" + case)), (first, first, joined))
+                with patch.dict(os.environ, self.env):
+                    verify_custody(saved, receipt)
+                self.move_base({"product": "baseline\n"})
+
+    def test_an_interrupted_rejoin_is_bound_and_landed_by_the_same_command(self):
+        # Prediction: killed between the new custody and the receipt, or between the receipt and the branch push, nothing of
+        # either binding is lost and the same acceptance lands. A second rejoin names its recovery ref as the first one did.
+        self.allocate(); self.accept()
+        name = read_json(self.receipt)["recovery_ref"]
+        def rejoin(text):
+            base, held = self.move_base({"product": "theirs, " + text}), self.sha
+            self.assertEqual(self.complete("--writers-stopped")[0]["rejoin"], {"base": base, "files": ["product"], "conflict": True})
+            self.run_cmd(["git", "-C", str(self.task), "merge", "-q", base], success=False)
+            (self.task / "product").write_text("both, " + text, encoding="utf-8")
+            self.g("commit", "-qam", "join main", work=self.task)
+            self.sha = self.g("rev-parse", "HEAD", work=self.task)
+            self.acceptance.write_text(self.acceptance.read_text(encoding="utf-8").replace(held, self.sha), encoding="utf-8")
+            return base
+        rejoin("once\n")
+        before = self.receipt.read_bytes()
+        for _ in range(2):
+            self.receipt.write_bytes(before)
+            self.cli("accept", "--receipt", self.receipt, "--acceptance", self.acceptance)
+        base = rejoin("twice\n")
+        self.assertEqual(self.complete("--writers-stopped")[0]["status"], "COMPLETE")
+        self.assertEqual(self.base_git("log", "-1", "--format=%P", "refs/heads/main").split(), [base, self.sha])
+        self.assertEqual(read_json(self.receipt)["recovery_ref"], name + "." + self.sha)
+
+    def test_a_base_another_process_fetches_at_the_same_time_never_goes_back(self):
+        # Prediction: with C landed and fetched by another process while this one is fetching, the answer and the tracking ref
+        # are C; the fetch Git fails because the ref moved is made again, and any other failure is reported at once.
+        from unittest.mock import patch
+        receipt = {"common_gitdir": self.g("rev-parse", "--absolute-git-dir"), "remote": "origin", "base": "main"}
+        run, calls = command, []
+        def racing(argv, **kwargs):
+            if "fetch" not in argv:
+                return run(argv, **kwargs)
+            calls.append(argv)
+            if len(calls) == 1:
+                newest.append(self.move_base({"elsewhere": "newest\n"}))
+                self.g("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            if len(calls) <= failures:
+                raise CompletionError(said)
+            return run(argv, **kwargs)
+        for said, failures in (("", 0), ("error: fetching ref refs/remotes/origin/main failed: incorrect old value provided", 1),
+                               ("error: cannot lock ref 'refs/remotes/origin/main': Unable to create 'main.lock': File exists.", 2),
+                               ("fatal: unable to access the remote", 9)):
+            with self.subTest(said=said), patch.dict(os.environ, self.env), patch.dict(remote_base.__globals__, command=racing):
+                newest, calls[:] = [], []
+                self.move_base({"elsewhere": "older\n"})
+                if failures == 9:
+                    with self.assertRaisesRegex(CompletionError, "unable to access"):
+                        remote_base(receipt)
+                    self.assertEqual(len(calls), 1)
+                    continue
+                self.assertEqual(remote_base(receipt), newest[0])
+                self.assertEqual(self.g("rev-parse", "refs/remotes/origin/main"), newest[0])
 
     def test_pr_mode_does_not_read_auto_setting(self):
         self.allocate(); self.accept()

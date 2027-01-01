@@ -67,6 +67,8 @@ Project policy is `git config --local devlyn.completionMode auto|pr`; absent mea
 
 `pr` pushes the exact accepted task ref and creates/reuses its exact repository, head and base PR. While OPEN, it cancels owned auto-merge, reports `PR` with its URL and retains the checkout. Once MERGED by any method, either mode cleans released resources in that call, on resume or at the next allocation. Default `auto` also merges the accepted commit. Command success alone never proves merge.
 
+`PR` with `rejoin` was not merged: the base changed `files` this task changed too, or conflicts with it. In the task worktree `git merge <rejoin.base>`, run again the checks those files can break (after a conflict, all of the task's checks), write the acceptance for that commit and make the same call again. `COMPLETE` with `landed_on` merged onto a base that changed `files` too after the last look: run the checks those files can break on the base now, and repair as a new change.
+
 Read recovery when the answer is anything but `COMPLETE`, `LOCAL_ONLY` or `PR`, is `COMPLETE` without a PR or names `merge_refused`; when cleanup is refused; after a failed run.
 
 ## 4. Bring the result into the original checkout

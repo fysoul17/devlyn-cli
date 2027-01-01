@@ -3767,6 +3767,45 @@ class LoopFixture(unittest.TestCase):
         self.assertEqual((result["status"], task["delivery"], task.get("reason"), self.calls("mw.t1")), ("DRAINED", "COMPLETE", None, 1))
 
     @unittest.skipIf(os.name == "nt", "fake gh and transport wrappers are POSIX shell scripts")
+    def test_a_task_whose_file_changed_on_the_base_waits_to_be_joined(self):
+        # Prediction: rj.t2 and rj.t3 are in flight at once, so both changed the loop's queue file, and somebody else has put
+        # the same notes.txt and another todo.txt on the base. A clean join lands: rj.t2, though both sides changed two files.
+        # One in conflict waits: the drain ends WAITING, names rj.t3's file and no person who must merge, and runs no executor
+        # again; once the base lacks that file, rj.t3 lands.
+        bare, data = self.remote(auto_allowed=False, merge_state="BLOCKED")
+        self.plan("rj", [CHAIN[0], ("t2", [], "Notes", [NOTES_CHECK]), ("t3", [], "Todo", [TODO_CHECK]),
+                         ("t4", ["t1", "t2", "t3"], "Greeting app", [APP_CHECK])],
+                  {"rj.t1": {"product": "greeting"}, "rj.t2": {"product": "notes"}, "rj.t3": {"product": "todo"}, "rj.t4": {"product": "app"}},
+                  delivery="auto")
+        self.drain(local=False)
+        def states(*values):
+            data.write_text(json.dumps(dict(json.loads(data.read_text(encoding="utf-8")), merge_states=list(values))), encoding="utf-8")
+        states("CLEAN", "BLOCKED", "BLOCKED")
+        tasks = self.tasks(self.drain(local=False))
+        self.assertEqual([tasks[f"rj.t{number}"]["delivery"] for number in (1, 2, 3)], ["COMPLETE", "PENDING", "PENDING"])
+        editor = self.root / "editor"
+        self.run_ok(["git", "clone", "-q", str(bare), str(editor)])
+        (editor / "todo.txt").write_text("todo of somebody else\n", encoding="utf-8")
+        (editor / "notes.txt").write_text("notes\n", encoding="utf-8")
+        self.g("add", "todo.txt", "notes.txt", work=editor)
+        self.g("commit", "-qm", "another todo", work=editor)
+        self.run_ok(["git", "-C", str(editor), "push", "-q", "origin", "main"])
+        states("CLEAN")
+        result = self.drain(local=False)
+        tasks = self.tasks(result)
+        self.assertEqual((result["status"], {identity: (task.get("delivery"), task.get("reason")) for identity, task in tasks.items()}), ("WAITING", {
+            "rj.t1": ("COMPLETE", None), "rj.t2": ("COMPLETE", None), "rj.t3": ("PR", "merge waits: it conflicts with what main has since changed "
+            "(todo.txt); it lands once the two are joined and checked together"),
+            "rj.t4": (None, "awaiting delivery of rj.t3")}))
+        self.g("pull", "-q", "--ff-only", work=editor)
+        self.g("rm", "-q", "todo.txt", work=editor)
+        self.g("commit", "-qm", "no other todo", work=editor)
+        self.run_ok(["git", "-C", str(editor), "push", "-q", "origin", "main"])
+        tasks = self.tasks(self.drain(local=False))
+        self.assertEqual([(tasks[f"rj.t{number}"]["delivery"], self.calls(f"rj.t{number}")) for number in (1, 2, 3, 4)], [("COMPLETE", 1)] * 4)
+        self.assertEqual(self.remote_rows(bare), {f"rj.t{number}": "x" for number in (1, 2, 3, 4)})
+
+    @unittest.skipIf(os.name == "nt", "fake gh and transport wrappers are POSIX shell scripts")
     def test_report_omits_the_branch_only_after_cleanup_deletes_it(self):
         _, data = self.remote(pending=True)
         self.plan("inv", [CHAIN[0]], {"inv.t1": {"product": "greeting"}}, delivery="auto")

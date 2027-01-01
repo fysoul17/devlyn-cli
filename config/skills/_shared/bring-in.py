@@ -223,6 +223,27 @@ def check_preparation(policy, version):
             raise Refused(f"{source}: unsupported strategy {strategy!r} with {version}; unset the setting or run the merge yourself.")
 
 
+def joined_tree(git, head, target, options=()):
+    """The tree of head joined with target, made without a checkout, or no tree and the paths in conflict. Needs Git 2.38."""
+    merged = git.run("merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", *options, head, target, check=False)
+    if merged.returncode not in (0, 1):
+        raise Refused(f"git merge-tree failed (exit {merged.returncode}).")
+    tree, *paths = merged.stdout.decode("utf-8", errors="surrogateescape").rstrip("\0").split("\0")
+    return (None, paths) if merged.returncode else (tree, [])
+
+
+def changed_on_both(git, ours, theirs):
+    """Files both commits changed since they parted, by any spelling, since one disk may not hold two."""
+    both = None
+    # With several common ancestors, a side that still has one's version of a file changed nothing the other lacks.
+    for start in git.text("merge-base", "--all", ours, theirs).splitlines():
+        sides = [set(git.text("diff-tree", "-r", "-z", "--name-only", "--no-renames", start, end).split("\0")) - {""} for end in (ours, theirs)]
+        spelled = set.intersection(*({name.casefold() for name in side} for side in sides))
+        touched = {name for name in set.union(*sides) if name.casefold() in spelled}
+        both = touched if both is None else both & touched
+    return both
+
+
 def prepare(git, args, policy, head, target):
     check_preparation(policy, git.text("--version"))
     cleanup = git.config("commit.cleanup")
@@ -231,9 +252,8 @@ def prepare(git, args, policy, head, target):
     name = merge_name(git, args.target, target)
     if policy.verify:
         verify_target(git, target)
-    merged = git.run("merge-tree", "--write-tree", "--name-only", "--no-messages", *policy.options, head, target, check=False)
-    if merged.returncode == 1:
-        paths = merged.stdout.decode("utf-8", errors="replace").splitlines()[1:]
+    tree, paths = joined_tree(git, head, target, policy.options)
+    if tree is None:
         directory = git.repo.parent / (git.repo.name + "-bring-in-resolution")
         rerun = ["python3", str(Path(__file__).resolve()), "--repo", str(git.repo), "--branch", args.branch, "--target", "<resolved-commit>"]
         if args.ff_only:
@@ -242,9 +262,6 @@ def prepare(git, args, policy, head, target):
                       shlex.join(["git", "-C", str(git.repo), "worktree", "add", "--detach", str(directory), head]) + "\n" +
                       shlex.join(["cd", str(directory)]) + "\n" + shlex.join(["git", "merge", args.target]) +
                       "\n# Resolve the conflicts, then:\ngit add -- <resolved-paths>\ngit commit\ngit rev-parse HEAD\n# Use that commit ID below:\n" + shlex.join(rerun))
-    if merged.returncode:
-        raise Refused(f"git merge-tree failed (exit {merged.returncode}).")
-    tree = merged.stdout.splitlines()[0].decode("ascii")
     message = git.run("fmt-merge-msg", "--into-name", args.branch, *policy.log, data=name).stdout
     # fmt-merge-msg always credits people; native merge --no-edit does not. Credits
     # occur before the sole shortlog heading. Descriptions (which may contain comment

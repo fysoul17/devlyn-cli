@@ -61,7 +61,9 @@ accuracy or token/speed improvement.
 5. Use Git and `gh`, no added dependency. Bind the intended GitHub repository,
    remote, base branch and source SHA; this task targets main. Push without force.
    Reuse PR only for the exact repository/head/base; validate remote head before
-   merge. Native `gh pr merge --auto --merge --match-head-commit <sha>` respects
+   merge. Ask for no merge with a base that conflicts or, for a direct task,
+   changed a file the task changed too: its worker joins that base and accepts
+   the result first. Native `gh pr merge --auto --merge --match-head-commit <sha>` respects
    required checks/reviews; no --admin, premature --delete-branch or strategy
    fallback. Unsupported policies fail visibly. Exit zero is not MERGED: query
    actual state and report pending with a resume command while retaining resources.
