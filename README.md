@@ -79,7 +79,9 @@ every drained task, are delivered by project policy from their own linked worktr
 accepted on its own; independent features, migrations and unrelated refactors go in separate pull requests. A commit request stays local and a PR request stops at the PR; otherwise accepted tasks default to
 scoped commit → push → PR → merge when the repository allows it (otherwise the PR waits for a person; while required
 checks or reviews have not passed it stays pending, and running the printed resume after they pass merges it, or a person
-merges it; with GitHub's Allow auto-merge on, delivery requests the merge, so it lands by itself). After the
+merges it; with GitHub's Allow auto-merge on, delivery requests the merge, so it lands by itself). When the base meanwhile
+changed a file a direct task changed too, or conflicts with it, no merge is asked for until the two are joined and checked
+together. After the
 PR merges, the worktree and branch its session released are cleaned; anything in use is
 kept. Set `git config --local devlyn.completionMode pr` to stop at the PR; `task-complete.py complete --mode auto|pr`
 overrides one task. Local-only/no-push instructions take precedence: nothing is pushed or merged;
