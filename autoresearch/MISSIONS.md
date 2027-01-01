@@ -42,11 +42,11 @@ The external-developer trial and broader Mission1 superiority remain open.
 
 **Hard NO list during Mission 1 (subject to the bounded 0118 exception and explicit 0120 single-task authorization above)**:
 - ❌ No worktree-per-task substrate work. Stays single-worktree on `main`.
-- ❌ No parallel-fleet smoke (N≥2 simultaneous runs). Single task only.
+- ✅ Runs side by side on one goal: lifted by the owner's request of 2027-01-01 (agents of every engine working in parallel on one big goal, without lost context or collisions). `_shared/goal.py` starts a run for each part of a divided goal. The N≥5 smoke of Mission 2 stays deferred.
 - ❌ No resource-lease helper / SQLite leases / port pool. Defaults stay (single dev server on 5173 is fine for one user).
 - ❌ No run-scoped state migration (`.devlyn/pipeline.state.json` stays at worktree root — 0118 protects admission without migrating this state).
 - ❌ No queue-length / wait-time instrumentation (parallel-readiness signals — out of scope).
-- ❌ No multi-agent coordination, knowledge-base sharing, self-replanning, audit manifest infrastructure beyond what `pipeline.state.json` already gives.
+- ✅ Coordination of the agents on one goal: lifted by the same request of 2027-01-01, as one record per goal (words, decisions, ownership, landing) in `_shared/goal.py`. ❌ Still no knowledge-base sharing, self-replanning or audit manifest infrastructure.
 - ❌ No qwen / gemma / local-model arm exploration (NORTH-STAR ops test #11 stays deferred).
 - ❌ No generic cross-vendor platform build; the authorized 0120 single-task profile/role/evaluation candidates are in scope.
 - ❌ No "skill description tuning to expand trigger surface." Description stays scoped to actual capabilities.

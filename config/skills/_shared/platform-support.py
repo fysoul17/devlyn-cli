@@ -491,10 +491,11 @@ def terminate_tree(child, job=None):
             return
 
 
-def run_process(argv, stdin, seconds, *, heartbeat=0, on_timeout=124, **popen):
+def run_process(argv, stdin, seconds, *, heartbeat=0, on_timeout=124, watch=None, **popen):
     """Run argv as an owned tree (its own POSIX session or Windows job), ended whole however the run ends; `popen`
-    passes cwd, env and streams. Returns the exit status, or `on_timeout` once `seconds` pass. On Windows argv may be a
-    command line passed verbatim."""
+    passes cwd, env and streams. Returns the exit status, or `on_timeout` once `seconds` pass or `watch`, asked with the
+    run's process id about ten times a second, says that it has to end. On Windows argv may be a command line passed
+    verbatim."""
     child = None
     job = _WindowsJob() if os.name == "nt" else None
     previous = {}
@@ -533,6 +534,8 @@ def run_process(argv, stdin, seconds, *, heartbeat=0, on_timeout=124, **popen):
             try:
                 return child.wait(timeout=0.1)
             except subprocess.TimeoutExpired:
+                if watch is not None and watch(job.target_pid if job is not None else child.pid):
+                    return on_timeout
                 now = time.monotonic()
                 if seconds and now - started >= seconds:
                     if heartbeat:
