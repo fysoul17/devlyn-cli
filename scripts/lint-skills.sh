@@ -633,6 +633,21 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 13. What the defaults send a session to is shipped, and what a session that divides its work reads stays short.
+# ---------------------------------------------------------------------------
+section "Check 13: Files the defaults name, and the length of divide.md"
+named_missing=0
+for f in $(grep -oE '_shared/[a-z.-]+\.(md|py)' CLAUDE.md | sort -u); do
+  [ -f "config/skills/$f" ] || { bad "CLAUDE.md names $f, which config/skills does not hold"; named_missing=1; }
+done
+[ $named_missing -eq 0 ] && ok "every _shared file the defaults name is shipped"
+if [ "$(wc -c < config/skills/_shared/divide.md)" -le 1500 ]; then
+  ok "divide.md holds at most 1500 bytes"
+else
+  bad "divide.md is longer than 1500 bytes"
+fi
+
+# ---------------------------------------------------------------------------
 # Summary.
 # ---------------------------------------------------------------------------
 echo

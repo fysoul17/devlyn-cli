@@ -8,12 +8,12 @@ where `<common git dir>` is `git rev-parse --path-format=absolute --git-common-d
 a linked task worktree commits there; plus `--model <model>` and `--effort <effort>`
 when the pin names them. Its prompt says it was started to implement and gives the builder brief of `_shared/review-loop.md` (a drain's packet is its brief): such a run is the executor and never hands the implementation on.
 
-For drain children, `queue.py` adds `--no-chrome` and a temporary `--settings`
-file (0600), sets `ENABLE_CLAUDEAI_MCP_SERVERS=false`, disables plugin sync and
-every enabled plugin (including synced plugins), and verifies the overrides
+For drain children and a goal's parts, `queue.py` and `goal.py` add `--no-chrome` and a temporary `--settings`
+file (0600), set `ENABLE_CLAUDEAI_MCP_SERVERS=false`, disable plugin sync and
+every enabled plugin (including synced plugins), and verify the overrides
 before spawning. Discovery or verification failure refuses the launch. Normal
 user settings, including `BASH_MAX_TIMEOUT_MS`, remain loaded; interactive and
-non-drain Claude invocations are unchanged.
+other Claude invocations are unchanged.
 The launch settings also force `env.ENABLE_CLAUDEAI_MCP_SERVERS="false"` and
 `disableClaudeAiConnectors=true` (recognized by Claude 2.1.314). Policy options
 precede all caller arguments; server denies use `--disallowedTools=<list>`.
