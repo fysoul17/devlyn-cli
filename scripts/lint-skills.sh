@@ -406,12 +406,16 @@ claude_argv='claude -p "<prompt>" --dangerously-skip-permissions --add-dir "<git
 codex_roots="-c 'sandbox_workspace_write.writable_roots=[\"<git dir>\",\"{worktree_git_dir}\"]'"
 adapter_roots="-c 'sandbox_workspace_write.writable_roots=[\"<git dir>\",\"<worktree git dir>\"]'"
 codex_network="-c 'sandbox_workspace_write.network_access=true'"
+grok_argv='/unattended-tools.py" grok -p "<prompt>" --always-approve --no-memory'
+agy_argv='/unattended-tools.py" agy -p "<prompt>" --dangerously-skip-permissions --add-dir '
 if ! grep -Fq -- "$claude_argv" config/skills/devlyn-ideate/SKILL.md \
+  || ! grep -Fq -- "$grok_argv" config/skills/devlyn-ideate/SKILL.md || ! grep -Fq -- "$grok_argv" config/skills/_shared/adapters/grok.adapter.md \
+  || ! grep -Fq -- "$agy_argv" config/skills/devlyn-ideate/SKILL.md || ! grep -Fq -- "$agy_argv" config/skills/_shared/adapters/antigravity.adapter.md \
   || ! grep -Fq -- "--skip-git-repo-check -s workspace-write $codex_roots $codex_network \"<prompt>\"" config/skills/devlyn-ideate/SKILL.md \
   || ! grep -Fq -- "$adapter_roots $codex_network" config/skills/_shared/adapters/codex.adapter.md; then
-  bad "ideate SKILL.md must give the exact Claude and Codex executor argv, and the Codex adapter the common and worktree Git directories as writable roots and network access"
+  bad "ideate SKILL.md must give the exact executor argv of Claude, Codex, Grok and Antigravity, the last two as their adapters do, and the Codex adapter the common and worktree Git directories as writable roots and network access"
 else
-  ok "ideate gives the exact Claude and Codex executor argv; the Codex adapter makes the common and worktree Git directories writable and allows network"
+  ok "ideate gives the exact executor argv of each engine that can execute; the Codex adapter makes the common and worktree Git directories writable and allows network"
 fi
 
 section "Check 6h: No undocumented spec.expected.json.browser_flows field"

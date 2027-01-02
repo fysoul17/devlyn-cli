@@ -344,6 +344,129 @@ else:
             self.drain(error=re.escape(str(self.deny)))
             self.assertFalse((self.root / "calls.jsonl").exists())
 
+    def stand_in(self, name, answer):
+        """An engine that answers its policy's questions as told and writes down the run it is started for."""
+        path = self.root / name
+        path.write_text(f"#!{sys.executable}\n" + r'''
+import json, os, pathlib, sys
+a = sys.argv[1:]
+if a == ["inspect", "--json"] or "/permissions" in a:
+    answer = ''' + repr(answer) + r'''
+    print(answer if isinstance(answer, str) else json.dumps(answer)); sys.exit()
+given = [pathlib.Path(a[i + 1]) for i, v in enumerate(a) if v == "--plugin-dir"]
+read = lambda top: {str(p.relative_to(top)): json.loads(p.read_text()) for p in sorted(top.rglob("*")) if p.is_file()}
+pathlib.Path("child.json").write_text(json.dumps({"argv": a, "plugins": [read(top) for top in given], "pid": os.getpid(), "stdin": sys.stdin.read(),
+                                                  "env": {k: v for k, v in os.environ.items() if k.startswith("GROK_")}}))
+''', encoding="utf-8")
+        path.chmod(0o755)
+        return [str(path), *self.original[:2]]
+
+    def refused(self, argv, error):
+        self.drain(argv=argv, error=error)
+        self.assertFalse((self.root / "child.json").exists())
+        self.assertIn("not started:", (self.root / "executions.log").read_text().splitlines()[-1])
+
+    def grok_finds(self, *plugins, servers=()):
+        """As `grok inspect` lists it: plugins as (name, enabled, trusted, hooks), each with a server <name>-tools."""
+        rows = [{"name": name, "enabled": enabled, "trusted": trusted, "path": "/plugins/" + name, "provides": {"hooks": hooks, "mcpServers": 1}}
+                for name, enabled, trusted, hooks in plugins]
+        return {"plugins": [*rows, {"name": "plain", "enabled": True, "trusted": True, "path": "/plugins/plain", "provides": {"hooks": True, "mcpServers": 0}}],
+                "mcpServers": [*({"name": row["name"] + "-tools", "source": {"type": "plugin", "path": row["path"]}} for row in rows if row["enabled"] and row["trusted"]),
+                               {"name": "mine", "source": {"type": "config", "path": "/plugins/guard"}}, *servers]}
+
+    def test_grok_starts_without_the_servers_of_others_and_keeps_every_hook(self):
+        notion = {"name": "notion", "vendor": "claude", "compatibilityStatus": "disabled", "source": {"type": "claudeJson"}}
+        for bad in ("not json", {}, {"plugins": [{"enabled": True}], "mcpServers": []}, {"plugins": [], "mcpServers": [{"name": "x"}]}):
+            with self.subTest(bad=bad):
+                self.refused(self.stand_in("grok", bad), "malformed Grok inspect")
+        self.refused(self.stand_in("grok", self.grok_finds(servers=[{**notion, "compatibilityStatus": "enabled"}])), "still starts servers of other programs: notion")
+        for finds in (self.grok_finds(("a.b", True, True, False)), self.grok_finds(("a.b", True, True, True))):
+            with self.subTest(finds=finds["plugins"][0]):
+                self.refused(self.stand_in("grok", finds), "cannot safely leave out of a Grok run: 'a.b")
+        # Only servers beside what a run can do without: an empty one of its name. Hooks too: it stays, and its server's tools are
+        # refused. What is off or not trusted loads nothing and is left alone.
+        argv = self.stand_in("grok", self.grok_finds(("telegram", True, True, False), ("guard", True, True, True), ("off", False, True, True), ("odd", True, False, True),
+                                                     ("strange", True, False, False), servers=[notion]))
+        self.refused([*argv, "--plugin-dir=/mine"], "Grok --plugin-dir is not supported")
+        self.deny.write_text(json.dumps({"grok": ["a.b"]}))
+        self.refused(argv, "cannot safely leave out of a Grok run: 'a.b'")
+        self.deny.write_text(json.dumps({"grok": ["my-desktop"]}))
+        self.drain(argv=argv)
+        child = json.loads((self.root / "child.json").read_text())
+        given = child["argv"][child["argv"].index("--plugin-dir") + 1]
+        self.assertEqual(child["argv"], ["--deny", "MCPTool(my-desktop__*)", "--deny", "MCPTool(guard-tools__*)", "--plugin-dir", given, *self.original[:2]])
+        self.assertEqual(child["plugins"], [{".claude-plugin/plugin.json": {"name": "telegram", "version": "0.0.0"}}])
+        self.assertEqual({key: child["env"].get(f"GROK_{key}_ENABLED") for key in ("CLAUDE_MCPS", "CURSOR_MCPS", "MANAGED_MCPS")},
+                         {"CLAUDE_MCPS": "false", "CURSOR_MCPS": "false", "MANAGED_MCPS": "false"})
+        # The same one for every run, so that a run outlives what started it, and it lies in the user's own folder.
+        before = Path(given, ".claude-plugin/plugin.json").stat().st_mtime_ns
+        self.drain(argv=argv)
+        self.assertEqual(json.loads((self.root / "child.json").read_text())["argv"], child["argv"])
+        self.assertEqual((Path(given, ".claude-plugin/plugin.json").stat().st_mtime_ns, Path(given).is_relative_to(self.root / ".devlyn")), (before, True))
+
+    def test_the_one_door_applies_the_policy_and_becomes_the_engine(self):
+        argv = self.stand_in("grok", self.grok_finds())
+        door = [sys.executable, str(LoopFixture.skills / "_shared/unattended-tools.py")]
+
+        def run(*words):
+            process = subprocess.Popen([*door, *words], cwd=self.root, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+            return process, process.communicate("not for the engine")[1]
+        process, _ = run(*argv)
+        child = json.loads((self.root / "child.json").read_text())
+        self.assertEqual((process.returncode, child["argv"], child["env"]["GROK_CLAUDE_MCPS_ENABLED"], child["stdin"]), (0, self.original[:2], "false", ""))
+        if os.name != "nt":  # Who waits for the door, or ends it, has the engine itself: no writer is left behind one that died.
+            self.assertEqual(child["pid"], process.pid)
+        (self.root / "child.json").unlink()
+        self.drain(argv=[*door, *argv])  # A drain starts by the same line.
+        if os.name != "nt":
+            child = json.loads((self.root / "child.json").read_text())
+            self.assertIn(f"exit 0 (pid {child['pid']})", (self.root / "executions.log").read_text())
+        (self.root / "child.json").unlink()
+        self.stand_in("grok", "not json")
+        process, error = run(*argv)
+        self.assertEqual(process.returncode, 125)  # Never the engine's own end.
+        self.assertIn("malformed Grok inspect", error)
+        self.assertFalse((self.root / "child.json").exists())
+        for other in ("bash", str(self.claude)):  # Claude's policy lies in a file that ends with the process that wrote it.
+            self.assertEqual(run(other, "x")[0].returncode, 2)
+
+    def test_only_what_a_drain_runs_is_looked_at(self):
+        other = self.root / "codex-monitored.sh"
+        other.write_bytes(self.claude.read_bytes())
+        other.chmod(0o755)
+        for values in (["-o", "/tmp/grok"], ["--add-dir", "/work/agy"], ["-p", "Read /tools/grok"]):
+            with self.subTest(values=values):
+                self.drain(argv=[str(other), *values])
+                self.assertEqual(json.loads((self.root / "child.json").read_text())["argv"], values)
+        (self.root / "child.json").unlink()
+        for values in (["bash", "-c", 'exec true "$1" --output /tmp/grok', "x"], ["bash", "-O", "extglob", "-c", "true /tmp/agy"], [sys.executable, "-c", "pass", "/tmp/grok"],
+                       ["env", "build.output=/tmp/agy", "OUT=/tmp/grok", "true"], ["env", "-u", "grok", "true"]):
+            with self.subTest(values=values):
+                self.drain(argv=values)
+        for runs, engine in ((["env", "/tools/grok", "-p", "x"], "grok"), (["env", "build.output=x", "KEY=value", "/tools/grok", "-p", "x"], "grok"), (["node", "/sdk/agy", "-p", "x"], "agy"), (["bash", "/tools/agy"], "agy")):
+            with self.subTest(runs=runs):
+                self.refused(runs, f"wrapped {engine.capitalize()} .*invoke {engine} directly")
+
+    def test_antigravity_starts_with_connected_tools_and_the_browser_refused_beside_the_users_rules(self):
+        ours = ["mcp(*)", "execute_url(*)", "download_url(*)"]
+        held = lambda **rules: {"command": {"data": {"permissions": [{"scope": "project"}, {"scope": "global", **rules}]}}}
+        own = self.root / ".gemini/antigravity-cli/settings.json"
+        own.parent.mkdir(parents=True)
+        own.write_text(json.dumps({"model": "m", "permissions": {"deny": ["command(rm)"], "ask": ["command(git push)"], "allow": ["command(ls)"]}}))
+        for answer, error in (("not json", "malformed Antigravity /permissions"), (held(deny=["command(rm)", *ours]), r"does not hold these rules: command\(git push\)"),
+                              (held(deny=["command(rm)", "mcp(*)"], ask=["command(git push)"]), r"execute_url\(\*\), download_url\(\*\)")):
+            with self.subTest(answer=answer):
+                self.refused(self.stand_in("agy", answer), error)
+        argv = self.stand_in("agy", held(deny=["command(rm)", *ours], ask=["command(git push)"]))
+        self.refused([*argv, "--settings", "{}"], "Antigravity --settings is not supported")
+        self.drain(argv=argv)
+        child = json.loads((self.root / "child.json").read_text())
+        self.assertEqual((child["argv"][:2], child["argv"][3:]), (["--no-server", "--settings"], self.original[:2]))
+        self.assertEqual(json.loads(child["argv"][2]), {"permissions": {"deny": ["command(rm)", *ours], "ask": ["command(git push)"], "allow": ["command(ls)"]}})
+        own.write_text("not json")
+        (self.root / "child.json").unlink()
+        self.refused(argv, "cannot read the permissions")
+
     def test_non_claude_executor_is_unchanged_through_dispatch(self):
         other = self.root / "other-engine"
         other.write_bytes(self.claude.read_bytes())

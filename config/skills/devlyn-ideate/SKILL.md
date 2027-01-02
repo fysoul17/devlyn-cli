@@ -113,6 +113,8 @@ See [loop.md](references/loop.md) for an unclear result or `--worktree-root`. Th
 |---|---|
 | Claude | `claude -p "<prompt>" --dangerously-skip-permissions --add-dir "<git dir>"` (drain prepends `--settings <temporary-policy.json> --no-chrome` and any `--disallowedTools=<list>` denies after `claude`) |
 | Codex | `bash "<DEVLYN_SHARED_DIR>/codex-monitored.sh" --skip-git-repo-check -s workspace-write -c 'sandbox_workspace_write.writable_roots=["<git dir>","{worktree_git_dir}"]' -c 'sandbox_workspace_write.network_access=true' "<prompt>"` |
+| Grok | `python3 "<DEVLYN_SHARED_DIR>/unattended-tools.py" grok -p "<prompt>" --always-approve --no-memory` |
+| Antigravity | `python3 "<DEVLYN_SHARED_DIR>/unattended-tools.py" agy -p "<prompt>" --dangerously-skip-permissions --add-dir "<git dir>"` |
 
 `<prompt>` carries the absolute binding values, while `{packet}` stays literal for the drain to fill:
 

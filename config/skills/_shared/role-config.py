@@ -75,9 +75,11 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
 def name(value, field):
+    """An engine's name, in lower case as its adapter's file is named: macOS and Windows find that file by any case, and nothing
+    else does. Every pinned name passes here where it enters."""
     if not isinstance(value, str) or not NAME.fullmatch(value):
         fail(f"{field} must be a nonempty identifier")
-    return value
+    return value.lower()
 
 
 INELIGIBLE = re.compile(r"^executor: no\s*$", re.M)
@@ -108,7 +110,7 @@ def choices(shared=SHARED):
 
 # Named `<engine>.adapter.md`: on a case-insensitive filesystem Claude Code loads `claude.md` as nested instructions.
 def adapter(engine, shared=SHARED):
-    name(engine, "engine")
+    engine = name(engine, "engine")
     path = shared / "adapters" / f"{engine}.adapter.md"
     if not path.is_file():
         fail(f"no adapter for {engine}; valid: {', '.join(choices(shared)['executor'])}")
@@ -150,9 +152,12 @@ def refuse_untaken(engine, model, effort, start, what):
             fail(f"{engine}'s {what} takes no {part}; name it {plain}")
 
 
-def review_command(engine, shared=SHARED):
-    """The program the engine's review starts: its adapter's header line `command: <program>`, else the engine's name."""
-    text = (shared / "adapters" / f"{engine}.adapter.md").read_text(encoding="utf-8")
+def program(engine, shared=SHARED):
+    """The program an engine is started with: its adapter's header line `command: <program>`, else the engine's name."""
+    try:
+        text = (shared / "adapters" / f"{engine}.adapter.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):  # A host without one is shown by its name.
+        return engine
     end = SECTION.search(text)
     match = COMMAND.search(text[:end.start() if end else len(text)])
     return match.group(1) if match else engine
@@ -164,7 +169,7 @@ def named(entry, what):
     parts = entry.split("/") if isinstance(entry, str) else []
     if not 1 <= len(parts) <= 3 or not all(NAME.fullmatch(part) for part in parts):
         fail(f"not {what} name: {entry!r}")
-    return (parts + ["", ""])[:3]
+    return ([name(parts[0], "engine"), *parts[1:]] + ["", ""])[:3]
 
 
 def reviewer(entry):
@@ -192,9 +197,9 @@ def reviewers(entries, shared=None, kept=()):
             if start is None:
                 fail(f"no review section for {engine}; valid: {', '.join(choices(shared)['reviewers'])}")
             refuse_untaken(engine, model, effort, start, "review")
-        if entry in seen:
+        if (engine, model, effort) in seen:
             fail(f"reviewer named twice: {entry}")
-        seen.add(entry)
+        seen.add((engine, model, effort))
     return entries
 
 
@@ -264,24 +269,25 @@ FAMILY = re.compile(r"[A-Za-z]+")
 REFRESH_SECONDS = 10
 
 
-def codex_models():
-    """The models Codex shows its user, each exact id with the efforts it takes, from the file Codex keeps them in.
+def codex_models(env=None):
+    """The models Codex shows its user, each exact id with the efforts it takes, from the file Codex keeps them in, with
+    the login `env` names (this process's when it is None).
     `codex debug models` only has Codex refresh that file: offline, signed out or with a broken file it prints the list
     built into the CLI and exits 0 all the same, so what it answers is no evidence, and a file Codex fetched within the
     last hour is. Without one this raises ValueError with the reason."""
-    helper = runpy.run_path(str(SHARED / "platform-support.py"))
+    helper, env = runpy.run_path(str(SHARED / "platform-support.py")), env or os.environ
     try:
         # One found through the working folder, where Windows looks first, is the repository's: a status never runs it.
         binary = shutil.which("codex") or ""
         if not os.path.isabs(binary):
             raise OSError("no `codex` outside the working folder")
         code = helper["run_process"](helper["native_argv"]([binary, "debug", "models"]), subprocess.DEVNULL,
-                                     REFRESH_SECONDS, on_timeout=None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                     REFRESH_SECONDS, on_timeout=None, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         ran = f"did not finish in {REFRESH_SECONDS} seconds" if code is None else f"exited {code}"
     except (OSError, subprocess.SubprocessError) as exc:
         ran = f"could not run ({exc})"
     try:
-        home = Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else Path.home() / ".codex"
+        home = Path(env["CODEX_HOME"]) if env.get("CODEX_HOME") else Path.home() / ".codex"
         kept = json.loads((home / "models_cache.json").read_bytes())
         # The fraction's length varies, and Python 3.9 does not read every one.
         fetched = datetime.datetime.strptime(re.sub(r"\.[0-9]+", "", kept["fetched_at"]), "%Y-%m-%dT%H:%M:%S%z")
@@ -323,8 +329,7 @@ def newest(family, effort, listed):
 def on_newest(rows, models):
     """A Codex reviewer's model written as letters alone is a family: its row names the newest one as the model, or
     has no start and says why. The list is read once, and only for a row that would start."""
-    # Without case, as macOS and Windows find the adapter's file.
-    families = [row for row in rows if row["engine"].lower() == "codex" and FAMILY.fullmatch(row["model"])
+    families = [row for row in rows if row["engine"] == "codex" and FAMILY.fullmatch(row["model"])
                 and row["availability"] == PRESENT]
     if families:
         try:
@@ -345,8 +350,7 @@ def builder(executor, host, started=False):
     """Who builds, in words the asking session acts on: `you`, or the fresh run that builds in its place. A pin that
     names a model is a fresh run of the host's own engine too: no session judges whether its model is the pinned
     one. A run that asks with its packet was started to implement, so it is the one that builds; one started
-    without a packet asks the same way as the session that started it, so the words except it. The host's name is
-    compared as typed."""
+    without a packet asks the same way as the session that started it, so the words except it."""
     if started or executor["engine"] == host and not any(executor[part] for part in PARTS):
         return "you"
     run = ", ".join([f"a fresh {executor['engine']} run", *(f"{part} {executor[part]}" for part in PARTS if executor[part])])
@@ -383,7 +387,7 @@ def resolve(work, default_engine, *, available=None, models=codex_models, shared
             except (OSError, UnicodeError):
                 start = None
             rows.append({"name": entry, "engine": part, "model": model, "effort": effort,
-                         "availability": "no-review-section" if start is None else presence(review_command(part, shared)),
+                         "availability": "no-review-section" if start is None else presence(program(part, shared)),
                          "start": start or ""})
         return rows
 
@@ -394,10 +398,11 @@ def resolve(work, default_engine, *, available=None, models=codex_models, shared
             return row
         return {**row, "availability": "unsupported", "start": ""}
 
+    host = default_engine.lower()  # Compared in any case, and checked only where it is the answer.
     origin, stored = pinned("executor")
     # read_config validates the checkout's pin; the invoking host needs no adapter to report its own default.
-    engine, model, effort = named(stored, "an executor") if stored else [name(default_engine, "engine"), "", ""]
-    availability = presence(engine)
+    engine, model, effort = named(stored, "an executor") if stored else [name(host, "engine"), "", ""]
+    availability = presence(program(engine, shared))
     if origin == "user":
         try:
             executor_name(stored, shared)
@@ -408,7 +413,7 @@ def resolve(work, default_engine, *, available=None, models=codex_models, shared
     review_origin, review_with = ("engines.json", own) if own else ("user", listed(user.get("reviewers", [])))
     offered = choices(shared)
     executor = {"engine": engine, "model": model, "effort": effort, "source": origin, "availability": availability}
-    return {"builder": builder(executor, default_engine, started), "executor": executor,
+    return {"builder": builder(executor, host, started), "executor": executor,
             "reviewers": own,
             "review_with": on_newest([{**as_named(row), "source": review_origin} for row in review_with], models),
             "stored": {"project": {role: project[role] for role in ROLES if project.get(role)},
@@ -429,7 +434,7 @@ def select(work, default_engine, *, available=None, models=codex_models, shared=
         # The pin to change is the one that holds it: a new one for this project would leave every other blocked.
         everywhere = " for every project" if executor["source"] == "user" else ""
         fail(f"pinned executor {executor['engine']} is unavailable; install and authenticate its CLI, "
-             f"verify `{executor['engine']} --version`, and retry, or pin an available engine with "
+             f"verify `{program(executor['engine'], shared)} --version`, and retry, or pin an available engine with "
              f"`devlyn-engines executor <name>`{everywhere}",
              f"{executor['engine']}-unavailable")
     return result
@@ -616,15 +621,27 @@ def self_test():
             "executor": builds("codex", "engines.json"), "reviewers": [], "review_with": [],
             "stored": {"project": {"executor": "codex"}, "user": {}},
             "inactive": ["pair_judge_priority", "roles"], "input": {"path": str(path.resolve()), "sha256": digest(legacy)},
-            "choices": {"executor": ["claude", "codex"], "reviewers": ["claude", "codex", "cursor", "grok"]},
-            "takes": {"executor": {"claude": both, "codex": both},
+            "choices": {"executor": ["antigravity", "claude", "codex", "grok"], "reviewers": ["claude", "codex", "cursor", "grok"]},
+            "takes": {"executor": {"antigravity": both, "claude": both, "codex": both, "grok": both},
                       "reviewers": {"claude": both, "codex": both, "cursor": [], "grok": both}}}, status
         assert select(work, "claude", available=here) == status
         every = sorted(p.name.removesuffix(".adapter.md") for p in (SHARED / "adapters").glob("*.adapter.md"))
-        assert every == ["claude", "codex", "cursor", "grok", "omp"] and every not in status["choices"].values(), every
+        assert every == ["antigravity", "claude", "codex", "cursor", "grok", "omp"] and every not in status["choices"].values(), every
         # A worker profile never becomes the executor.
         path.write_bytes(b'{"roles":{"worker":{"engine":"codex"}}}')
         assert resolve(work, "claude", available=here)["executor"]["engine"] == "claude"
+        # An engine's name is written in any case and is one engine; whether it is there is asked of its program.
+        for pin in ("Antigravity", "antigravity"):
+            edit(work, pin)
+            for present, expected in (("agy", PRESENT), ("antigravity", "CLI-unavailable")):
+                executor = resolve(work, "claude", available=lambda candidate: candidate == present)["executor"]
+                assert (executor["engine"], executor["availability"]) == ("antigravity", expected), (pin, present, executor)
+            path.unlink()
+        assert resolve(work, "Grok", available=here)["executor"]["engine"] == "grok"
+        for pin, host in (("Codex", "codex"), ("codex", "Codex")):
+            edit(work, pin)
+            assert resolve(work, host, available=here)["builder"] == "you", (pin, host)
+            path.unlink()
         # Dispatch fails closed for an unavailable pin; the invoking CLI is reported, never blocked.
         path.write_bytes(b'{"executor":"codex"}')
         try:
@@ -643,8 +660,8 @@ def self_test():
         (ineligible / "adapters/codex.adapter.md").write_text("# Codex adapter\n", encoding="utf-8")
         path.write_bytes(legacy)
         # A refused name lists only the engines that can execute.
-        for engine, shared, message in (("kimi", SHARED, "no adapter for kimi; valid: claude, codex"),
-                                        ("grok", SHARED, "grok is ineligible as executor"),
+        for engine, shared, message in (("kimi", SHARED, "no adapter for kimi; valid: antigravity, claude, codex, grok"),
+                                        ("cursor", SHARED, "cursor is ineligible as executor"),
                                         ("grok", ineligible, "no adapter for grok; valid: codex"),
                                         ("judge", ineligible, "ineligible as executor"),
                                         ("../codex", SHARED, "nonempty identifier")):
@@ -655,7 +672,7 @@ def self_test():
             else:
                 raise AssertionError(f"{engine} was pinned")
             assert path.read_bytes() == legacy
-        for bad in (b'{"executor":"codex","executor":"claude"}', b'{"executor":NaN}', b'[]', b'{"executor":"grok"}'):
+        for bad in (b'{"executor":"codex","executor":"claude"}', b'{"executor":NaN}', b'[]', b'{"executor":"cursor"}'):
             path.write_bytes(bad)
             try:
                 resolve(work, "claude", available=here)
@@ -866,7 +883,8 @@ def reviewer_self_test(work, path):
     assert names(status()) == ["gamma/m", "ghost", "beta"]
     for bad, message in ((["gamma/m", "gamma"], "no review section for gamma; valid: alpha, beta, delta"),
                          (["ghost/model-x"], "no review section for ghost; valid: alpha, beta, delta"),
-                         (["ghost", "ghost"], "reviewer named twice: ghost")):
+                         (["ghost", "ghost"], "reviewer named twice: ghost"),
+                         (["alpha", "Alpha"], "reviewer named twice: Alpha")):
         refused(lambda: edit_reviewers(work, bad, shared=team), message)
     refused(lambda: reviewers(["gamma/m", "ghost", "beta"], team), "no review section for gamma; valid: alpha, beta, delta")
     edit_reviewers(work, ["beta"], shared=team)
@@ -889,7 +907,7 @@ def reviewer_self_test(work, path):
                                                   encoding="utf-8")
     # The program a review starts is named only on a header line (cursor's names `cursor-agent`); a line in a
     # section never names it, so zeta's review starts `zeta`.
-    assert (review_command("cursor"), review_command("zeta", team)) == ("cursor-agent", "zeta")
+    assert (program("cursor"), program("antigravity"), program("zeta", team), program("nobody")) == ("cursor-agent", "agy", "zeta", "nobody")
     path.write_bytes(b'{"reviewers":["alpha/model-x"]}')
     for bad, message in ((["alpha/model-y"], "alpha's review takes no model; name it alpha"),
                          (["alpha/model-y/high"], "alpha's review takes no model; name it alpha"),
@@ -1404,14 +1422,9 @@ def newest_self_test(work, path):
     assert status(["codex", "codex/gpt-6-astra/xhigh", "codex/astra-mini", "codex/gpt6", "claude/opus/max", "grok/latest"], unread) == [
         started("codex", ""), started("codex/gpt-6-astra/xhigh", "gpt-6-astra", "xhigh"), started("codex/astra-mini", "astra-mini"),
         started("codex/gpt6", "gpt6"), started("claude/opus/max", "opus", "max", "claude"), started("grok/latest", "latest", "", "grok")]
-    # An adapter is found by its file name, so where file names have no case `Codex` starts Codex: its family is the
-    # newest model too, and its exact model stays. Where they have case, no adapter has that name.
+    # `Codex` is Codex, on every file system: its family is the newest model too, and its exact model stays.
     rows = status(["Codex/astra/high", "Codex/gpt-6-astra/xhigh"], lambda: listed)
-    if (SHARED / "adapters/Codex.adapter.md").is_file():
-        assert rows == [started("Codex/astra/high", "gpt-6.10-astra", "high", "Codex"),
-                        started("Codex/gpt-6-astra/xhigh", "gpt-6-astra", "xhigh", "Codex")], rows
-    else:
-        assert [(row["availability"], row["start"]) for row in rows] == [("no-review-section", "")] * 2, rows
+    assert rows == [started("Codex/astra/high", "gpt-6.10-astra", "high"), started("Codex/gpt-6-astra/xhigh", "gpt-6-astra", "xhigh")], rows
 
     # The newest does not take the pinned effort: no start, and why. Violating control: an older one takes it.
     row, = status(["codex/astra/xhigh"], lambda: listed)
@@ -1617,7 +1630,7 @@ def main():
         work = args.workdir if args.packet is None else drain_checkout(args.packet)
         value = (select if args.select else resolve)(work, args.default_engine, started=args.packet is not None)
         engine = named(args.set_executor, "an executor")[0] if args.set_executor else None
-        if engine and shutil.which(engine) is None:
+        if engine and shutil.which(program(engine)) is None:
             print(f"Pinned {args.set_executor}, which is unavailable here: where this pin applies, dispatch stops with "
                   f"BLOCKED:{engine}-unavailable until it is installed.", file=sys.stderr)
         print(json.dumps(value, sort_keys=True))

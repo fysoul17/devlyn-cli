@@ -10,9 +10,9 @@
 const ENGINE_CAPABILITIES = Object.freeze({
   claude: { minimum: '2.1.307', executor: true },
   codex: { minimum: '0.163.0', executor: true },
-  grok: { minimum: '1.0.62', executor: false },
+  grok: { minimum: '1.0.62', executor: true },
   omp: { minimum: '16.5.0', executor: false },
-  antigravity: { minimum: '1.4.4', executor: false },
+  antigravity: { minimum: '1.4.4', executor: true },
   cursor: { minimum: '2025.09.12-4852336', executor: false },
   opencode: { minimum: '1.19.2', executor: false },
   kimi: { minimum: '2.3.0', executor: false },

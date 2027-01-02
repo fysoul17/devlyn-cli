@@ -181,7 +181,7 @@ refused with `engine-version-unsupported` `{minimum}`; a missing or malformed
 version with `engine-version-unreadable`. The version a run-folder channel was examined on
 (Antigravity, Cursor, below) refuses nothing: between the floor and that version an engine
 keeps the plan it had before the channel. Configured means prepared delivery,
-not a model obeyed instructions. Only the existing Claude/Codex executor adapters
+not a model obeyed instructions. The executor adapters of Claude, Codex, Grok and Antigravity
 are supported. OMP explicitly declares `executor: no`.
 
 Channel reason codes: `principles-task-only`, `principles-session-start-only`, `principles-unavailable`,

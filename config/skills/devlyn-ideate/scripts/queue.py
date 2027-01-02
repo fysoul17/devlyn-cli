@@ -1342,15 +1342,16 @@ def ensure_submission(identity, packet_path, packet, executor, checkout=None):
     record(log, "start")
     with contextlib.ExitStack() as stack:
         try:
-            env = None
-            claude_names = {"claude", "claude.exe", "claude.cmd", "claude.bat"}
-            if Path(argv[0]).name.lower() in claude_names:
-                argv, env = stack.enter_context(shared("unattended-tools")["claude_launch"](argv, worktree))
-            else:
+            tools = shared("unattended-tools")
+            argv, env = stack.enter_context(tools["launch"](argv, worktree))
+            if env is None:  # No engine that is started directly, so none that the policy has reached.
                 paths = [Path(part.replace("\\", "/")) for part in argv]
                 node_wrapper = any(path.name.lower() in {"node", "node.exe"} for path in paths)
+                if wrapped := tools["wrapped"](argv):
+                    raise ValueError(f"unattended tools: wrapped {wrapped.capitalize()} or ambiguous Node CLI executor {argv[0]!r} is unsupported; "
+                                     f"invoke {wrapped} directly as argv[0]")
                 for part, path in zip(argv, paths):
-                    if path.name.lower() in claude_names or (path.name.lower() == "cli.js" and
+                    if tools["program"](part) == "claude" or (path.name.lower() == "cli.js" and
                             (node_wrapper or any("claude" in parent.lower() for parent in path.parts[:-1]))):
                         raise ValueError(f"unattended tools: wrapped Claude or ambiguous Node CLI executor {argv[0]!r} via {part!r} is unsupported; "
                                          "invoke claude directly as argv[0]")

@@ -2876,12 +2876,12 @@ fs.rmSync = (file, ...rest) => {{
             'stored': {'project': {'executor': 'codex'}, 'user': {}},
             'inactive': ['pair_judge_priority', 'roles'],
             'input': {'path': str(engines.resolve()), 'sha256': hashlib.sha256(legacy).hexdigest()},
-            'choices': {'executor': ['claude', 'codex'], 'reviewers': ['claude', 'codex', 'cursor', 'grok']},
-            'takes': {'executor': {'claude': both, 'codex': both},
+            'choices': {'executor': ['antigravity', 'claude', 'codex', 'grok'], 'reviewers': ['claude', 'codex', 'cursor', 'grok']},
+            'takes': {'executor': {'antigravity': both, 'claude': both, 'codex': both, 'grok': both},
                       'reviewers': {'claude': both, 'codex': both, 'cursor': [], 'grok': both}}})
         self.assertEqual(role('--select', path=bins), status)
         every = sorted(p.name.removesuffix('.adapter.md') for p in (self.package / 'config/skills/_shared/adapters').glob('*.adapter.md'))
-        self.assertEqual(every, ['claude', 'codex', 'cursor', 'grok', 'omp'])
+        self.assertEqual(every, ['antigravity', 'claude', 'codex', 'cursor', 'grok', 'omp'])
         self.assertNotIn(every, status['choices'].values())
         self.assertEqual(engines.read_bytes(), legacy)
         # Unavailable: status reports it; dispatch selection fails visibly and substitutes nothing.
@@ -2895,7 +2895,7 @@ fs.rmSync = (file, ...rest) => {{
         # Pins are validated before any byte changes; clear keeps unrelated keys and drops the inactive ones.
         engines.write_bytes(legacy)
         self.assertIn('BLOCKED:invalid-engine-config: no adapter for kimi', role('--set-executor', 'kimi', code=1))
-        self.assertIn('BLOCKED:invalid-engine-config: grok is ineligible as executor', role('--set-executor', 'grok', code=1))
+        self.assertIn('BLOCKED:invalid-engine-config: cursor is ineligible as executor', role('--set-executor', 'cursor', code=1))
         self.assertEqual(engines.read_bytes(), legacy)
         role('--set-executor', 'claude', path=bins)
         self.assertEqual(json.loads(engines.read_bytes()), {**json.loads(legacy), 'executor': 'claude'})
@@ -2923,7 +2923,7 @@ fs.rmSync = (file, ...rest) => {{
         self.own_home()
         script = self.package / 'config/skills/_shared/role-config.py'
         engines = self.project / '.devlyn/engines.json'; engines.parent.mkdir()
-        for host in ('pi', 'grok', 'claude', 'codex', 'omp'):
+        for host in ('pi', 'grok', 'antigravity', 'claude', 'codex', 'omp'):
             for keep in ({}, {'custom': 7}):
                 with self.subTest(host=host, keep=keep):
                     engines.write_text(json.dumps({'executor': 'codex', 'roles': {}, 'pair_judge_priority': [], **keep}), encoding='utf-8')
@@ -2937,9 +2937,9 @@ fs.rmSync = (file, ...rest) => {{
                     self.assertEqual(status['executor'], builds(host, 'default', 'CLI-unavailable'))
                     self.assertEqual(status['inactive'], [])
                     self.assertEqual(json.loads(run(argv, env=env).stdout), status)
-                    if host in ('pi', 'grok'):
+                    if host in ('pi', 'omp'):
                         blocked = run([*argv, '--select'], env=env, code=1)
-                        reason = 'no adapter for pi' if host == 'pi' else 'grok is ineligible as executor'
+                        reason = 'no adapter for pi' if host == 'pi' else 'omp is ineligible as executor'
                         self.assertIn(reason.encode(), blocked.stderr)
 
     def test_reviewer_pins_status_set_and_clear(self):
@@ -3105,7 +3105,7 @@ fs.rmSync = (file, ...rest) => {{
         self.assertEqual(refused.stdout, b'')
         self.assertEqual(json.loads(role(path=self.case / 'no-binaries').stdout)['builder'], fresh('codex run'))
         # The open CLI's name is checked only where it is the answer, when nothing is pinned; with a pin it is
-        # compared as typed, so status, selection and a change answer as they did before the key.
+        # only compared, so status, selection and a change answer as they did before the key.
         typed = 'Claude Code'
         for args in ((), ('--select',), ('--set-reviewers', 'codex')):
             self.assertEqual(json.loads(role(*args, host=typed).stdout)['builder'], fresh('codex run'))
@@ -3154,9 +3154,9 @@ fs.rmSync = (file, ...rest) => {{
         # One project names an engine alone, which a release before this one reads; refused names change no byte.
         raw = mine.read_bytes()
         for args, error in ((('--set-executor', 'codex/model-x'), "one project names an engine only: 'codex/model-x'"),
-                            (('--user', '--set-executor', 'grok'), 'grok is ineligible as executor'),
+                            (('--user', '--set-executor', 'cursor'), 'cursor is ineligible as executor'),
                             (('--user', '--set-executor', 'codex/$(id)'), "not an executor name: 'codex/$(id)'"),
-                            (('--user', '--set-executor', 'kimi/model-x'), 'no adapter for kimi; valid: claude, codex')):
+                            (('--user', '--set-executor', 'kimi/model-x'), 'no adapter for kimi; valid: antigravity, claude, codex, grok')):
             self.assertIn('BLOCKED:invalid-engine-config: ' + error, role(*args, code=1))
             self.assertEqual(mine.read_bytes(), raw); self.assertFalse(engines.parent.exists())
         # Per role the checkout's own pin wins and the user's fills the rest; an empty list is no list.
@@ -3224,14 +3224,14 @@ fs.rmSync = (file, ...rest) => {{
                     result = role(*args)
                     status = json.loads(result.stdout)
                     self.assertEqual(status['executor'], builds('codex', 'engines.json' if raw else 'default'))
-                    self.assertEqual(status['choices'], {'executor': ['claude', 'codex'], 'reviewers': ['claude', 'codex', 'cursor', 'grok']})
+                    self.assertEqual(status['choices'], {'executor': ['antigravity', 'claude', 'codex', 'grok'], 'reviewers': ['claude', 'codex', 'cursor', 'grok']})
                     stderr = result.stderr.decode('utf-8')
                     self.assertEqual(len(stderr.splitlines()), 1, stderr)
                     self.assertIn('broken.adapter.md', stderr); self.assertIn('folder.adapter.md', stderr)
         for unreadable in ('broken', 'folder'):
             with self.assertRaises((OSError, UnicodeError)):
                 (shared / f'adapters/{unreadable}.adapter.md').read_text(encoding='utf-8')
-        for engine, message in (('broken', 'invalid start byte'), ('folder', 'no adapter for folder; valid: claude, codex')):
+        for engine, message in (('broken', 'invalid start byte'), ('folder', 'no adapter for folder; valid: antigravity, claude, codex, grok')):
             pinned = json.dumps({'executor': engine}).encode()
             engines.write_bytes(pinned)
             for args in ((), ('--select',)):
