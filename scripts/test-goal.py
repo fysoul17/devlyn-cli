@@ -9,11 +9,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import shutil
 import signal
 import subprocess
@@ -302,9 +304,11 @@ class GoalFixture(unittest.TestCase):
         self.lead("begin", "--engine", "claude")
 
     def command(self, name, text):
-        path = self.bin / name
+        """Put in its place whole: a keeper may be calling it."""
+        path = self.bin / f"{name}.new"
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
+        self.tool["shared"]("platform-support")["retry_refused"](path.replace, self.bin / name)
 
     def engine(self, name):
         """The stand-in as the engine's own command: a script, and on Windows behind the shim npm writes."""
@@ -363,7 +367,9 @@ class GoalFixture(unittest.TestCase):
     def cause(self, name):
         return self.goal().part(name).standing[1:3]
 
-    def until(self, check, what, within=600):  # It bounds only how soon a real hang is told; on a full processor one Git command took a second.
+    def until(self, check, what, within=600 if os.name == "nt" else 180):
+        """Wait for what has to come. The limit only tells a real hang, and soon: a longer one hid a hang behind the end of the whole
+        job. On a full Windows processor one Git command took a second, so what comes needs longer there."""
         deadline = time.monotonic() + within
         while not (value := check()):
             if time.monotonic() > deadline:
@@ -405,9 +411,38 @@ class GoalFixture(unittest.TestCase):
         self.lead = Session(self)
         self.lead("begin", "--engine", "claude")
 
-    def server(self, **values):
+    def server(self, change=lambda state: {}, **values):
+        """What the stand-in of GitHub holds, after this change of it: under its lock, as its own commands read and write it."""
         path = self.root / "gh.json"
-        path.write_text(json.dumps({**(json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}), **values}), encoding="utf-8")
+        with self.tool["shared"]("platform-support")["file_lock"](f"{path}.lock", blocking=True):
+            state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            after = {**state, **change(state), **values}
+            if after != state:
+                path.write_text(json.dumps(after), encoding="utf-8")
+        return after
+
+    @contextlib.contextmanager
+    def outage(self):
+        """GitHub gives no answer meanwhile; each try is a byte of the file this yields."""
+        gh, tries = (self.bin / "gh").read_text(encoding="utf-8"), self.root / "unanswered"
+        self.command("gh", f"#!/bin/sh\nprintf . >> {shlex.quote(str(tries))}\necho 'no network' >&2\nexit 1\n")
+        yield tries
+        self.command("gh", gh)
+
+    @contextlib.contextmanager
+    def hang(self, words):
+        """A call of GitHub with these words hangs meanwhile, as the file this yields shows, and is answered after that."""
+        gh, hangs = (self.bin / "gh").read_text(encoding="utf-8"), self.root / "hangs"
+        self.command("gh-after", gh)
+        self.command("gh", f"#!/bin/sh\ncase \"$*\" in *{shlex.quote(words)}*) touch {shlex.quote(str(hangs))}; while [ -e {shlex.quote(str(hangs))} ]; do sleep 0.1; done;; esac\n"
+                           f"exec {shlex.quote(str(self.bin / 'gh-after'))} \"$@\"\n")
+        yield hangs
+        self.command("gh", gh)
+        hangs.unlink()
+
+    def close_request(self, url):
+        """Somebody closes this pull request by hand."""
+        self.server(lambda state: {"prs": [{**pr, "state": "CLOSED", "autoMergeRequest": None} if pr["url"] == url else pr for pr in state["prs"]]})
 
     def on_main(self, path):
         return subprocess.run(["git", "--git-dir", str(self.bare), "show", f"main:{path}"], capture_output=True, text=True, encoding="utf-8").stdout
@@ -636,7 +671,7 @@ class StateTable(GoalFixture):
         self.until(lambda: not (self.root / "crash-whole").exists() and not self.goal().part("whole").held, "the keeper's death")
         self.lead("status", "--wait")
         self.reaches("whole", "landed")
-        self.assertEqual(json.loads((self.root / "gh.json").read_text(encoding="utf-8")).get("creates"), 1)
+        self.assertEqual(self.server().get("creates"), 1)
         self.assertEqual(len(self.calls("whole")), 1)
 
     @POSIX_ONLY
@@ -676,7 +711,7 @@ def complete(args, *, warnings=None):
         while "everything is finished" not in said[-1]:
             said.append(self.lead("status", "--wait"))
         self.assertRegex(said[-1], r"(?s)goal g .* done .*b +finished .*its pull request waits for a person")
-        self.assertEqual((self.on_main("b.txt"), json.loads((self.root / "gh.json").read_text(encoding="utf-8"))["merges"]), ("", 2))
+        self.assertEqual((self.on_main("b.txt"), self.server()["merges"]), ("", 2))
 
     @POSIX_ONLY
     def test_a_landing_github_does_not_answer_is_told_and_tried_again(self):
@@ -686,6 +721,71 @@ def complete(args, *, warnings=None):
         self.server(auto_setting_error=False)
         self.assertIn("whole landed", self.lead("status", "--wait"))
         self.assertEqual(len(self.calls("whole")), 1)
+
+    @POSIX_ONLY
+    def test_a_landing_that_waits_outlasts_an_outage_and_is_judged_by_what_github_says(self):
+        self.remote(merge_state="BLOCKED")
+        # Every wait takes a tenth of its time: GitHub is looked at every three seconds.
+        self.skills_that("slept = time.sleep\ntime.sleep = lambda seconds: slept(seconds / 10)\n")
+        self.plan(part("a", lands=True), part("b", lands=True))
+        landing = lambda name: self.goal().part(name).landing
+        unanswered = lambda: [landing(name).get("unanswered") for name in "ab"]
+        self.until(lambda: [landing(name)["status"] for name in "ab"] == ["PENDING"] * 2, "both wait")
+        # A pull request that waits for its checks for half an hour is no run without a sign.
+        self.assertEqual((self.said(1800), [self.goal().part(name).held for name in "ab"]), ({}, [True, True]))
+        with self.outage() as tries:
+            self.until(lambda: all(unanswered()), "a look without an answer")
+            since, count = unanswered(), tries.stat().st_size
+            self.until(lambda: tries.stat().st_size >= count + 4, "about two more looks at each")
+            self.assertEqual((unanswered(), [landing(name)["status"] for name in "ab"]), (since, ["PENDING"] * 2))
+            # For a moment it is no news, and after twenty minutes it is, once for as long as it lasts.
+            self.assertEqual((self.said(0), [*self.said(1800)]), ({}, [*self.said(3600)]))
+            self.assertRegex("\n".join(self.said(1800).values()), "\n".join(
+                rf"{name} got no answer for 20 minutes: .*looked at again by itself; no answer since .*no network" for name in "ab") + "$")
+            self.assertRegex(self.lead("status"), r"(?s)· working ·.*a +finished .*no network.*b +finished .*no network")
+            self.assertEqual([self.goal().part(name).held for name in "ab"], [True, True])
+            self.close_request(self.goal().part("a").bound["pr_url"])
+        self.until(lambda: landing("a")["status"] == "BLOCKED" and unanswered() == [None, None], "the answers")
+        self.assertEqual(landing("b")["status"], "PENDING")
+        self.assertEqual([*self.said(1800).values()], ["a is finished and not landed: PR is closed without merge; retain task"])
+        self.server(merge_state="CLEAN")
+        self.reaches("b", "landed")
+        self.assertEqual([step for step, _ in itertools.groupby((fact["status"], bool(fact["unanswered"])) for fact in self.facts("landing", "b"))],
+                         [("PENDING", False), ("PENDING", True), ("PENDING", False), ("COMPLETE", False)])
+        self.assertEqual([len(self.calls(name)) for name in "ab"], [1, 1])
+
+    @POSIX_ONLY
+    def test_a_look_that_does_not_come_back_is_told_and_what_it_brings_is_taken(self):
+        self.remote(merge_state="BLOCKED", auto_allowed=True)
+        self.skills_that("slept = time.sleep\ntime.sleep = lambda seconds: slept(seconds / 10)\n")
+        text = self.goal_py.read_text(encoding="utf-8")
+        self.assertIn("\nQUIET = 20 * 60 ", text)
+        self.goal_py.write_text(text.replace("\nQUIET = 20 * 60 ", "\nQUIET = 2 "), encoding="utf-8")
+        whole, landings = lambda: self.goal().part("whole"), lambda: self.facts("landing", "whole")
+        said = lambda after: [text for key, text in self.said(after).items() if key.startswith("whole/")]  # The others may still clean up.
+        ask = lambda: self.plan(part("a"), part("b"), part("whole", "a", "b", lands=True))
+        # Its first look, with nothing on the record yet; one while its pull request waits; and the one that takes that back.
+        for words, status, state, ask in (("pr list", None, "finished", ask), ("pr view", "PENDING", "finished", lambda: None),
+                                          ("--disable-auto", "PENDING", "working", lambda: self.lead.start("tell", "--stop", "whole"))):
+            with self.hang(words) as hangs:
+                answer = ask()
+                self.until(lambda: hangs.exists() and whole().landing.get("unanswered") and whole().state == state, f"{words} hangs, and that is on the record")
+                self.assertEqual((whole().landing["status"], whole().held, said(0)), (status, True, []))
+                self.assertRegex("\n".join(said(1800)),
+                                 r"^whole got no answer for 20 minutes: what it asked GitHub or Git at \S+ has not come back and is still waited for$")
+                before = len(landings())
+            self.until(lambda: any(not fact["unanswered"] for fact in landings()[before:]), f"what {words} brings")
+        answer()
+        self.reaches("whole", "stopped")
+        self.assertIsNone(whole().landing["unanswered"])
+        # On a full computer a look that does not hang may take the two seconds too, and is then told and answered in between.
+        self.assertEqual([status for status, _ in itertools.groupby(fact["status"] for fact in landings())], [None, "PENDING", "HELD"])
+
+    def said(self, after):
+        """What a lead that waits hears this many seconds from now, by its key."""
+        later = time.time() + after
+        with mock.patch.object(time, "time", lambda: later):
+            return dict(self.tool["concerns"](self.goal(), True))
 
     def test_a_part_without_a_sign_is_named_once(self):
         self.script(a=[{"hold": "go"}])
@@ -849,7 +949,7 @@ class TwoAtOnce(GoalFixture):
         for answer in [self.lead.start("begin", "--engine", "claude") for _ in range(3)]:
             answer()
         self.reaches("whole", "landed")
-        server = json.loads((self.root / "gh.json").read_text(encoding="utf-8"))
+        server = self.server()
         self.assertEqual((server["creates"], server["merges"]), (1, 1))
 
 
@@ -1762,10 +1862,9 @@ class ThirdReview(GoalFixture):
         # A delivery that goal.py did not write down: by hand, or by a keeper that died before it could.
         receipt, = [path for path in self.common.glob("devlyn-completion/*/receipt.json") if json.loads(path.read_text(encoding="utf-8"))["branch"] == "devlyn-goal/g/whole"]
         self.ok(sys.executable, self.skills / "_shared/task-complete.py", "complete", "--receipt", receipt, "--mode", "auto")
-        server = lambda: json.loads((self.root / "gh.json").read_text(encoding="utf-8"))
-        self.assertTrue(server()["prs"][0]["autoMergeRequest"])
+        self.assertTrue(self.server()["prs"][0]["autoMergeRequest"])
         self.assertIn("whole: stopped, work kept", self.lead("tell", "--stop", "whole"))
-        self.assertIsNone(server()["prs"][0]["autoMergeRequest"])
+        self.assertIsNone(self.server()["prs"][0]["autoMergeRequest"])
         self.assertIn("pull/1 is not its result any more: close it if it is still open.", self.lead("status"))
 
     @POSIX_ONLY
@@ -1854,8 +1953,7 @@ class FourthReview(GoalFixture):
         gh, url = (self.bin / "gh").read_text(encoding="utf-8"), self.goal().part("a").bound["pr_url"]
         self.command("gh", "#!/bin/sh\necho 'no network' >&2\nexit 1\n")
         self.assertIn("could not be taken back", self.lead("tell", "--stop", "a"))
-        prs = json.loads((self.root / "gh.json").read_text(encoding="utf-8"))["prs"]
-        self.server(prs=[{**pr, "state": "CLOSED", "autoMergeRequest": None} if pr["url"] == url else pr for pr in prs])
+        self.close_request(url)
         self.command("gh", gh)
         self.assertIn("a: resumed with it, run 2", self.lead("tell", "a", "Do it again."))
         self.until(lambda: self.goal().part("a").landing["status"] == "PENDING", "its second pull request")

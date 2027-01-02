@@ -40,6 +40,10 @@ class WriterActive(CompletionError):
     """An observed process still uses the owned files: wait for it or stop it, then resume."""
 
 
+class CommandFailed(CompletionError):
+    """A command outside gave an error, so nothing was judged here: asked again later, it may answer."""
+
+
 def require(condition, message):
     if not condition:
         raise CompletionError(message)
@@ -47,7 +51,8 @@ def require(condition, message):
 
 def command(argv, *, cwd=None, ok=(0,), env=None):
     result = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8")
-    require(result.returncode in ok, f"{shlex.join(argv[:4])}: {result.stderr.strip() or result.stdout.strip()}")
+    if result.returncode not in ok:
+        raise CommandFailed(f"{shlex.join(argv[:4])}: {result.stderr.strip() or result.stdout.strip()}")
     return result.stdout.removesuffix("\n")
 
 
@@ -2140,9 +2145,15 @@ def self_test(names=None):
 
 # Fixtures use real Git and isolated config. Wrappers translate only transport
 # to the local bare remote and inject interruption AFTER real effects; gh is fake.
-FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+# GitHub's state is one file: who changes it while others may holds its lock from the read to the write, a test too.
+STAND_IN = f'''#!/usr/bin/env python3
+import atexit, json, os, pathlib, runpy, subprocess, sys
 p = pathlib.Path(os.environ['FIXTURE_GH'])
+def locked(): return runpy.run_path({str(Path(__file__).resolve().with_name("platform-support.py"))!r})['file_lock'](str(p) + '.lock', blocking=True)
+'''
+
+
+FAKE_GH = STAND_IN + r'''lock = locked(); lock.__enter__(); atexit.register(lock.__exit__, None, None, None)  # For as long as this command runs.
 d = json.loads(p.read_text(encoding="utf-8")); a = sys.argv[1:]
 prs = d.setdefault('prs', [])  # PR number n is prs[n-1]; several may be open at once.
 def save(): p.write_text(json.dumps(d), encoding="utf-8")
@@ -2243,13 +2254,12 @@ exec "$REAL_GIT" "$@"
 '''
 
 
-GIT_WRAPPER = r'''#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
-a = sys.argv[1:]
-p = pathlib.Path(os.environ['FIXTURE_GH']); d = json.loads(p.read_text(encoding="utf-8"))
-if 'push' in a and any(x.startswith('--force-with-lease=') for x in a) and d.pop('remote_delete_race',False):
-    subprocess.check_call([os.environ['REAL_GIT'],'--git-dir',d['bare'],'update-ref','refs/heads/'+d['prs'][0]['headRefName'],d['race_sha']])
-    p.write_text(json.dumps(d), encoding="utf-8")
+GIT_WRAPPER = STAND_IN + r'''a = sys.argv[1:]
+with locked():
+    d = json.loads(p.read_text(encoding="utf-8"))
+    if 'push' in a and any(x.startswith('--force-with-lease=') for x in a) and d.pop('remote_delete_race',False):
+        subprocess.check_call([os.environ['REAL_GIT'],'--git-dir',d['bare'],'update-ref','refs/heads/'+d['prs'][0]['headRefName'],d['race_sha']])
+        p.write_text(json.dumps(d), encoding="utf-8")
 for operation in ('push', 'fetch', 'ls-remote'):
     if operation in a and 'origin' in a:
         prefix = a[:a.index(operation)]
@@ -2260,8 +2270,9 @@ for operation in ('push', 'fetch', 'ls-remote'):
 r = subprocess.run([os.environ['REAL_GIT'],*a])
 event = 'delete' if 'push' in a and any(x.startswith(':refs/') for x in a) else 'push' if 'push' in a else 'remove' if 'worktree' in a and 'remove' in a else None
 if r.returncode == 0 and event:
-    d = json.loads(p.read_text(encoding="utf-8")); d[event+'s'] = d.get(event+'s',0)+1
-    fail = d.pop('interrupt_'+event,False); p.write_text(json.dumps(d), encoding="utf-8")
+    with locked():
+        d = json.loads(p.read_text(encoding="utf-8")); d[event+'s'] = d.get(event+'s',0)+1
+        fail = d.pop('interrupt_'+event,False); p.write_text(json.dumps(d), encoding="utf-8")
     if fail: sys.exit(1)
 sys.exit(r.returncode)
 '''
@@ -4780,6 +4791,20 @@ ctypes.CDLL(None).pthread_exit(None)
             self.assertEqual(proc.returncode, 0, out+err)
         d = json.loads(self.data.read_text(encoding="utf-8"))
         self.assertEqual((d["pushs"], d["creates"], d["merges"]), (1,1,1))
+
+    def test_the_stand_in_keeps_what_commands_at_once_wrote(self):
+        # Prediction: every request opened and every push made at the same time is in GitHub's state, each request under a number of its own.
+        heads, before = [f"task/at-once-{number}" for number in range(8)], self.server().get("pushs", 0)
+        command = ["gh", "pr", "create", "--base", "main", "--title", "t", "--body", "b", "--repo", "github.com/test/project", "--head"]
+        procs = [subprocess.Popen(args, cwd=self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+                 for head in heads for args in ([*command, head], ["git", "push", "-q", "origin", f"main:refs/heads/{head}"])]
+        for proc in procs:
+            out, _ = proc.communicate(timeout=300)
+            self.assertEqual(proc.returncode, 0, out)
+        d = self.server()
+        self.assertEqual((d["creates"], d["pushs"] - before), (len(heads), len(heads)))
+        self.assertEqual(sorted((pr["number"], pr["url"].rsplit("/", 1)[-1]) for pr in d["prs"]), [(number, str(number)) for number in range(1, len(heads) + 1)])
+        self.assertEqual(sorted(pr["headRefName"] for pr in d["prs"]), heads)
 
     def test_custody_failure_and_evidence_tamper(self):
         self.allocate(); self.accept()

@@ -32,6 +32,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import uuid
@@ -39,7 +40,7 @@ import uuid
 SHARED = Path(__file__).resolve().parent
 ME = f"python3 {shlex.quote(str(Path(__file__).resolve()))}"
 ID = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
-QUIET = 20 * 60  # Seconds without a sign from a part before its lead is told, once. Nothing is ended for it.
+QUIET = 20 * 60  # Seconds without a sign from a run, or an answer from GitHub, before its lead is told, once. Nothing is ended for it.
 DAY = 24 * 60 * 60  # How long an entry whose process cannot be read, or a finished goal, is still shown.
 # The lines of code and tests that working side by side has to take off one writer's way. A goal at about 3,000 by this sum lost
 # clearly to one writer on 2027-01-02: its review rounds do not shrink with the parts. This is twice that, and only a trial on a
@@ -1536,6 +1537,31 @@ def refuse(goal, begun, kind, text, retry=True):
     return text if retry and not begun["again"] else ""
 
 
+@contextlib.contextmanager
+def outlasted(goal, part, since):
+    """Around what task-complete.py asks GitHub and Git. A command that hangs says nothing, so once it took QUIET that is on the
+    record, beside it. It goes on, and what it brings in the end is written down after that."""
+    began, back, beside = now(), threading.Event(), Goal(goal.common, goal.id)
+
+    def watch():
+        end = time.monotonic() + QUIET  # Without the time a laptop slept.
+        while (left := end - time.monotonic()) > 0:
+            if back.wait(left):
+                return
+        with beside.locked():
+            if not back.is_set():
+                landing = beside.part(part.id).landing
+                beside.record("landing", part=part.id, attempt=part.attempt, unanswered=since,
+                              **{key: landing[key] for key in ("status", "pr", "rejoin", "refused")},
+                              text=f"what it asked GitHub or Git at {clock(began)} has not come back and is still waited for")
+
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        yield
+    finally:
+        back.set()
+
+
 def land(goal, name, withdraw=False):
     """Have task-complete.py bind the accepted commit and deliver it, or take back a delivery GitHub may still make."""
     helper = completion()
@@ -1543,32 +1569,37 @@ def land(goal, name, withdraw=False):
         part = goal.part(name)
         if not withdraw and part.interrupt():
             return ""
-    lands, place = part.plan["lands"], part.accepted_place
+    lands, place, since = part.plan["lands"], part.accepted_place, part.landing.get("unanswered") or now()
     receipt = part.receipt(place)
     try:
         need(receipt, f"the receipt of {place['branch']} is gone")
         local = bool(receipt.get("local_only"))
         withdraw or local or origin(goal)
-        result = helper["complete"](argparse.Namespace(
-            receipt=str(goal.common / "devlyn-completion" / receipt["id"] / "receipt.json"), operation_id=None,
-            local_only=local, writers_stopped=True,
-            acceptance=None if receipt.get("acceptance") else str(Path(receipt["worktree"]) / ".devlyn/acceptance.json"),
-            # A mode set on the receipt by hand holds; without one it is the project's.
-            mode="pr" if not local and (withdraw or lands == "pr") else None))
+        with outlasted(goal, part, since):
+            result = helper["complete"](argparse.Namespace(
+                receipt=str(goal.common / "devlyn-completion" / receipt["id"] / "receipt.json"), operation_id=None,
+                local_only=local, writers_stopped=True,
+                acceptance=None if receipt.get("acceptance") else str(Path(receipt["worktree"]) / ".devlyn/acceptance.json"),
+                # A mode set on the receipt by hand holds; without one it is the project's.
+                mode="pr" if not local and (withdraw or lands == "pr") else None))
         status, back = result.get("delivery_status") or result["status"], result.get("rejoin")
         waits = {"PR": "its pull request waits for a person", "PENDING": f"its pull request waits: {result.get('merge_waits') or 'GitHub merges it'}"}
         text = (f"the base moved, and {', '.join(back['files'])} changed on both sides" if back
                 else result.get("merge_refused") or waits.get(status, ""))
         fact = {"status": "HELD" if withdraw and status == "PR" else status, "text": text, "pr": result.get("pr"),
-                "rejoin": None if withdraw else back, "refused": bool(result.get("merge_refused")) and not back and not withdraw}
+                "rejoin": None if withdraw else back, "refused": bool(result.get("merge_refused")) and not back and not withdraw, "unanswered": None}
     except (Exception, SystemExit) as exc:  # Whatever it is, its lead has to hear it, not a log.
         if not part.receipt(place).get("acceptance"):  # Nothing is bound: the finish itself was refused.
             with goal.locked():
                 return refuse(goal, part.begun, "failed", line(exc), retry=not isinstance(exc, GoalError))
         fact = {"status": "CLOSED" if withdraw and "closed without merge" in str(exc) else "BLOCKED", "text": line(exc),
-                "pr": receipt.get("pr_url"), "rejoin": None, "refused": False}
+                "pr": receipt.get("pr_url"), "rejoin": None, "refused": False, "unanswered": None}
+        if part.landing["status"] == "PENDING" and not withdraw and isinstance(exc, helper["CommandFailed"]):
+            # Nothing is judged, so it waits as before. An outage ends by itself, and so does this.
+            fact.update(status="PENDING", unanswered=since,
+                        text=f"its pull request waits and is looked at again by itself; no answer since {clock(since)}: {line(exc)}")
     with goal.locked():
-        if any(goal.part(name).landing[key] != fact[key] for key in fact):
+        if any(goal.part(name).landing.get(key) != fact[key] for key in fact):
             goal.record("landing", part=name, attempt=part.attempt, **fact)
         part = goal.part(name)
         if part.landed and (part.pending or part.begun["rev"] != part.rev):
@@ -1855,13 +1886,17 @@ def concerns(goal, lead):
     yield from goal.untold() if lead else ()
     for part in goal.parts:
         state, kind, text, _, since = part.standing
+        running = part.begun and not part.ended
+        unanswered = part.landing.get("unanswered") if part.held and not running else None
         if state == "stopped":
             yield f"{part.id}/{part.attempt}/{kind}", f"{part.id} {'asks' if kind == 'question' else 'stopped'}"
         elif state == "landed":
             yield f"{part.id}/landed", f"{part.id} landed"
-        elif state == "finished" and part.landing["status"] in ("PR", "BLOCKED"):
+        elif state == "finished" and part.landing["status"] in ("PR", "BLOCKED") and not unanswered:
             yield f"{part.id}/{part.attempt}/{text}", f"{part.id} is finished and not landed: {line(text)}"
-        if part.held and time.time() - part.sign() > QUIET:
+        if unanswered and age(unanswered) > QUIET:
+            yield f"{part.id}/{part.attempt}/unanswered/{unanswered}", f"{part.id} got no answer for {QUIET // 60} minutes: {line(part.landing['text'])}"
+        if part.held and running and time.time() - part.sign() > QUIET:
             yield f"{part.id}/{part.attempt}/quiet", f"{part.id} gave no sign for {QUIET // 60} minutes; words end its run and resume it with them"
     if goal.state == "done":
         yield f"done/{goal.plan['rev']}", "everything is finished"
