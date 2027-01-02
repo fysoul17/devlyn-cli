@@ -579,6 +579,9 @@ else:
 
 def self_test() -> int:
     monitor_descendant_regression()
+    blocked = subprocess.run([sys.executable, __file__, "dispatch", "--binary", sys.executable, "--timeout", "0", "--heartbeat", "30", "--", "the task"],
+                             env={**os.environ, "CODEX_BLOCKED": "1"}, stdin=subprocess.DEVNULL, capture_output=True)
+    assert blocked.returncode == 126 and b"[codex-monitored] CODEX_BLOCKED=1 " in blocked.stderr and blocked.stderr.rstrip().endswith(b"args: the task"), blocked
     if os.name == "nt":
         print("SKIP POSIX executable-shell wrapper fixture; native npm transport is covered by test-windows-portability.py")
         return 0
@@ -609,6 +612,10 @@ def complete_dispatch(exit_code):
 
 def dispatch_codex(args):
     argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+    if blocked := os.environ.get("CODEX_BLOCKED"):  # As the wrapper says it, for a caller that starts this without the wrapper.
+        print(f"[codex-monitored] CODEX_BLOCKED={blocked} — refusing codex invocation (solo_claude / L1 arm enforcement). args: {' '.join(argv)}",
+              file=sys.stderr)
+        return 126
     prompt = os.environ.get("DEVLYN_CODEX_PROMPT_FILE")
     if prompt == "":
         raise TransportError("DEVLYN_CODEX_PROMPT_FILE must name a readable prompt file")
