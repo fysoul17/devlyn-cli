@@ -80,6 +80,19 @@ def file_lock(path, *, blocking=False):
         yield
 
 
+def retry_refused(act, *args, **kwargs):
+    """act(...) on a file that is replaced whole while others read it. For as long as one side has the file open, Windows
+    refuses the other: waited out here for about two seconds, then raised as the error it is."""
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            return act(*args, **kwargs)
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)  # Readers that never pause leave only short gaps; tried every 50 ms, a replace waited ten times as long.
+
+
 SHIM_NODE = re.compile(r'IF EXIST "%(?:~dp0|dp0%)\\node\.exe"')
 SHIM_RUN = re.compile(r'(?:"%_prog%"|"%~dp0\\node\.exe"|\bnode)\s+"%(?:~dp0|dp0%)\\([^"\r\n]+)"\s+%\*')
 SHIM_SET = re.compile(r'(?im)^[ \t]*@?SET[ \t]+"?([^=" \t]+)=')

@@ -62,7 +62,7 @@ def shared(name):
 
 def read_json(path):
     require(stat.S_ISREG(path.lstat().st_mode), f"JSON must be a nonsymlink regular file: {path}")
-    return shared("expected-contract")["loads_strict_json"](path.read_text(encoding="utf-8"))
+    return shared("expected-contract")["loads_strict_json"](shared("platform-support")["retry_refused"](path.read_text, encoding="utf-8"))
 
 
 def atomic_json(path, value):
@@ -73,7 +73,7 @@ def atomic_json(path, value):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        shared("platform-support")["retry_refused"](os.replace, temporary, path)
         managed = value.get("allocation") in ("managed_pending", "managed_owned")
         if managed:
             directory = path.parent
@@ -1112,9 +1112,11 @@ def bind_acceptance(receipt, path, supplied):
         destination.rename(path.parent / (".custody-" + uuid.uuid4().hex))
     custody(work, destination, files)
     recovery = ref_sha(receipt, recovery_ref)
-    require(recovery in {None, sha}, "recovery ref changed")
-    if recovery is None:
-        gref(receipt, "update-ref", recovery_ref, sha, "0"*len(sha))
+    if recovery != sha:
+        # A bind that ended before its receipt left the ref at its own commit, which only a commit that holds it may take on.
+        require(not recovery or not gref(receipt, "rev-list", "-n", "1", recovery, "^"+sha),
+                f"recovery ref changed: it keeps {recovery}, which {sha} does not hold; merge that into the task branch, then check and accept the commit that holds both")
+        gref(receipt, "update-ref", recovery_ref, sha, recovery or "0"*len(sha))
     receipt.pop("rejoin", None)
     receipt.update(renewed, recovery_ref=recovery_ref, acceptance=acceptance, acceptance_digest=file_record(acceptance_path)["sha256"], source_sha=sha, publish_sha=sha, files=files)
     if acceptance.get("verdict") == "FAILED":
@@ -5200,6 +5202,30 @@ ctypes.CDLL(None).pthread_exit(None)
         self.assertEqual(self.complete("--writers-stopped")[0]["status"], "COMPLETE")
         self.assertEqual(self.base_git("log", "-1", "--format=%P", "refs/heads/main").split(), [base, self.sha])
         self.assertEqual(read_json(self.receipt)["recovery_ref"], name + "." + self.sha)
+
+    def test_a_bind_that_failed_before_its_receipt_is_made_again_by_a_commit_that_holds_it(self):
+        # Prediction: the disk is full once the recovery ref is set, and nothing is bound. A commit that does not hold the kept one
+        # is refused and the ref stays; the next one, made on it, is bound and the ref names it.
+        from unittest.mock import patch
+        self.allocate(); self.accept()
+        save, kept, ref = atomic_json, self.sha, read_json(self.receipt)["recovery_ref"]
+        def full(path, value):
+            if path == self.receipt:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            save(path, value)
+        with patch.dict(os.environ, self.env), patch.dict(accept.__globals__, atomic_json=full), self.assertRaisesRegex(OSError, "No space left"):
+            accept(argparse.Namespace(receipt=str(self.receipt), acceptance=str(self.acceptance)))
+        self.assertEqual((self.g("rev-parse", ref), read_json(self.receipt).get("acceptance")), (kept, None))
+        for holds, parent in ((False, kept + "^"), (True, kept)):
+            with self.subTest(holds=holds):
+                sha = self.g("commit-tree", kept + "^{tree}", "-p", parent, "-m", "again")
+                self.g("reset", "-q", "--hard", sha, work=self.task)
+                self.acceptance.write_text(self.acceptance.read_text(encoding="utf-8").replace(self.sha, sha), encoding="utf-8")
+                self.sha = sha
+                result, _ = self.cli("accept", "--receipt", self.receipt, "--acceptance", self.acceptance, success=holds)
+                self.assertIn("" if holds else f"recovery ref changed: it keeps {kept}, which {sha} does not hold", result.get("reason", ""))
+                self.assertEqual((self.g("rev-parse", ref), read_json(self.receipt).get("source_sha")), (sha, sha) if holds else (kept, None))
+        self.assertEqual(self.complete("--writers-stopped")[0]["status"], "COMPLETE")
 
     def test_a_base_another_process_fetches_at_the_same_time_never_goes_back(self):
         # Prediction: with C landed and fetched by another process while this one is fetching, the answer and the tracking ref

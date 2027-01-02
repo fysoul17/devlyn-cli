@@ -258,20 +258,19 @@ def held(path):
 
 def save(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    for left in range(40, -1, -1):
-        try:
-            return completion()["atomic_json"](path, value)
-        except PermissionError:
-            if os.name != "nt" or not left:  # Windows refuses to replace a file while somebody reads it.
-                raise
-            time.sleep(0.05)
+    completion()["atomic_json"](path, value)
+
+
+def load(path):
+    """What save() wrote, read whole also while it is replaced."""
+    return json.loads(shared("platform-support")["retry_refused"](path.read_text, encoding="utf-8"))
 
 
 def entries(common):
     found = []
     for path in sorted((common / "devlyn-goals/entries").glob("*.json")):
-        with contextlib.suppress(OSError, ValueError):  # Replaced or removed while we look.
-            found.append({**json.loads(path.read_text(encoding="utf-8")), "path": path})
+        with contextlib.suppress(OSError, ValueError):  # Removed while we look, or not to be read: it says nothing about the others.
+            found.append({**load(path), "path": path})
     return sorted(found, key=lambda entry: entry["since"])
 
 
@@ -287,7 +286,7 @@ class Goal:
         lines = log.read_bytes().split(b"\n")[:-1] if log.exists() else []
         try:
             self.log = [{**json.loads(row), "seq": number} for number, row in enumerate(lines)]
-            self.plan = json.loads(plan.read_text(encoding="utf-8")) if plan.exists() else None
+            self.plan = load(plan) if plan.exists() else None
         except ValueError as exc:
             raise GoalError(f"the record of goal {self.id} in {self.home} cannot be read: {exc}") from exc
         need(not self.plan or self.plan["schema"] == 1, f"goal {self.id} was made by a newer devlyn-cli: update this one")
@@ -857,7 +856,7 @@ def neighbours(goal):
 def marked(spot):
     """The goal and part a run's worktree belongs to, from the mark in its own Git directory; None for any other checkout."""
     path = spot.own / "devlyn-goal.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    return load(path) if path.exists() else None
 
 
 def reviewers(roles):
@@ -901,7 +900,8 @@ def enter(spot, who):
     for entry in entries(spot.common):
         there = lives(entry, table)
         if there is False or there is None and age(entry["since"]) > DAY:
-            entry["path"].unlink(missing_ok=True)
+            with contextlib.suppress(PermissionError):  # Somebody reads it: a second try could meet what its owner just wrote.
+                entry["path"].unlink(missing_ok=True)
         elif entry["path"] == mine:
             before = entry
         elif entry["checkout"] == who["checkout"]:
@@ -1160,7 +1160,11 @@ def claude_line(goal, spot, row, prompt, talk, last):
 
 def codex_line(goal, spot, row, prompt, talk, last):
     roots = json.dumps([str(goal.common), str(spot.own)], ensure_ascii=False)
-    return ["bash", str(SHARED / "codex-monitored.sh"), "--skip-git-repo-check", "-s", "workspace-write",
+    door = ["bash", str(SHARED / "codex-monitored.sh")]
+    if os.name == "nt":  # There bash changes the words a native program gives it, and that script only starts this.
+        binary = os.environ.get("CODEX_BIN") or os.environ.get("CODEX_REAL_BIN") or "codex"
+        door = [sys.executable, str(SHARED / "invocation-receipt.py"), "dispatch", "--binary", binary, "--timeout", "0", "--heartbeat", "30", "--"]
+    return [*door, "--skip-git-repo-check", "-s", "workspace-write",
             "-c", f"sandbox_workspace_write.writable_roots={roots}", "-c", "sandbox_workspace_write.network_access=true",
             "--json", "-o", str(last), *([f"--model={row['model']}"] if row["model"] else []),
             *(["-c", f"model_reasoning_effort={json.dumps(row['effort'])}"] if row["effort"] else []),

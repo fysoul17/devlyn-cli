@@ -286,11 +286,11 @@ jobs:
     needs: posix
     if: ${{ !cancelled() }}
     runs-on: windows-2025
-    # Measured: 41 minutes on a healthy hosted run (2026-11-15, before this change's checks). Every labelled check and
-    # probe in the native step has its own cap; in the worst case the caps add up to 164 minutes before setup (the
-    # 2700 s loop suite, the 900 s activation and package suites, two 480 s suites, thirteen 240 s checks, eight 120 s
-    # code-page counts, five 60 s probes and controls). The limit is a backstop set from the measured time, not from
-    # that sum.
+    # Measured: 89 minutes with the goal suite (2027-01-02, run 53269060713). Every labelled check and probe in the
+    # native step has its own cap; in the worst case the caps add up to 239 minutes before setup (the 4500 s goal suite,
+    # the 2700 s loop suite, the 900 s activation and package suites, two 480 s suites, thirteen 240 s checks, eight
+    # 120 s code-page counts, five 60 s probes and controls). The limit is a backstop set from the measured time, not
+    # from that sum.
     timeout-minutes: 125
     steps:
       # The checkout is the test: Git for Windows refuses any tracked path Windows cannot
@@ -438,9 +438,11 @@ jobs:
               # Every engine planned natively from the release, as the app plans each pane; 15 of 77 skip here.
               ('activation', [sys.executable, '-X', 'utf8=0', str(workspace / 'scripts/test-harness-activation.py'),
                   '--package-root', str(release)], 900),
-              # Keepers and runs as real processes, each run in its own job; what reads the process table skips here. Not
-              # measured here yet: the cap is the loop suite's rule of thumb, three times a loaded Mac's 15 minutes.
-              ('goal', [sys.executable, '-X', 'utf8=0', str(workspace / 'scripts/test-goal.py'), '--package-root', str(package)], 2700),
+              # Keepers and runs as real processes, each run in its own job; what reads the process table skips here. 100 tests,
+              # 39 of them skipped, took 2696 s of 2700 (run 53269060713), about 180 s of it one failure's wait, where Linux
+              # takes 400 s for all 100: each test starts dozens of processes, a keeper alone 20 to 35. The loop suite has the
+              # same ratio, 290 s there and 2033 s here. So it gets 4500 s.
+              ('goal', [sys.executable, '-X', 'utf8=0', str(workspace / 'scripts/test-goal.py'), '--package-root', str(package)], 4500),
               # What the app sends to a release and reads from its answers.
               ('app-contract', [sys.executable, '-X', 'utf8=0', str(workspace / 'scripts/test-harness-app-contract.py'),
                   '--package-root', str(release)], 480),

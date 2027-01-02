@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -66,7 +67,7 @@ if name == "claude":
 elif name == "grok":
     prompt, talk, resumed = option("-p"), option("-r") or option("--session-id"), "-r" in argv
     assert "--always-approve" in argv and option("--output-format") == "streaming-json" and option("--deny") == "MCPTool(deploys__*)", argv
-    assert [str(path.relative_to(option("--plugin-dir"))) for path in pathlib.Path(option("--plugin-dir")).rglob("*.*") if path.is_file()] == [".claude-plugin/plugin.json"], argv
+    assert [path.relative_to(option("--plugin-dir")).as_posix() for path in pathlib.Path(option("--plugin-dir")).rglob("*.*") if path.is_file()] == [".claude-plugin/plugin.json"], argv
     assert argv.count("--plugin-dir") == argv.count("--deny") == 1 and os.environ["GROK_CLAUDE_MCPS_ENABLED"] == os.environ["GROK_MANAGED_MCPS_ENABLED"] == "false", argv
 elif name == "agy":
     prompt, talk, resumed = option("-p"), option("--conversation") or str(uuid.uuid4()), "--conversation" in argv
@@ -362,7 +363,7 @@ class GoalFixture(unittest.TestCase):
     def cause(self, name):
         return self.goal().part(name).standing[1:3]
 
-    def until(self, check, what, within=180):
+    def until(self, check, what, within=600):  # It bounds only how soon a real hang is told; on a full processor one Git command took a second.
         deadline = time.monotonic() + within
         while not (value := check()):
             if time.monotonic() > deadline:
@@ -942,11 +943,14 @@ class Words(GoalFixture):
         self.plan(*TWO, by=lead)
         self.at("a", 1)
         own = self.g("rev-parse", "--absolute-git-dir", at=self.calls("a")[0]["cwd"])
-        self.assertIn("resumed with it, run 2", lead("tell", "a", "Keep the charts."))
+        words = r'Keep "the charts" of C:\\share\"a b\" and /usr/local as they are: \\'
+        self.assertIn("resumed with it, run 2", lead("tell", "a", words))
         self.reaches("whole", "finished")
+        self.assertEqual([call["prompt"] for call in self.calls("a")],
+                         [self.tool["PROMPT"], f"{self.tool['PROMPT']}\nWords for you from the lead, which change what you do from here: {words}"])
         self.assertEqual([call["talk"] for call in self.calls("a")], [self.calls("a")[0]["talk"]] * 2)
         roots = json.loads(re.search(r"writable_roots=(\[.*\])", " ".join(self.calls("a")[0]["argv"]))[1])
-        self.assertEqual(roots, [str(self.common), own])
+        self.assertEqual([Path(root) for root in roots], [self.common, Path(own)])
 
     def test_grok_and_antigravity_build_are_ended_and_resumed(self):
         for engine in ("grok", "antigravity"):
@@ -1121,6 +1125,67 @@ class Words(GoalFixture):
         with mock.patch.dict(platform, {"file_lock": full}):  # Nothing was written.
             self.assertEqual(said(("target", "g/a"), ("words", "This one.")), [("refused", "a")])
 
+    def test_what_is_replaced_while_others_read_it_is_read_and_replaced_whole(self):
+        helper, path, done, wrong = self.tool["completion"](), self.root / "receipt.json", threading.Event(), []
+        helper["atomic_json"](path, {"n": 0})
+
+        def reads():
+            while not done.is_set():
+                try:
+                    helper["read_json"](path)
+                except Exception as exc:
+                    wrong.append(exc)
+        readers = [threading.Thread(target=reads) for _ in range(3)]
+        for reader in readers:
+            reader.start()
+        try:
+            for n in range(1, 401):
+                helper["atomic_json"](path, {"n": n})
+        finally:
+            done.set()
+            for reader in readers:
+                reader.join()
+        self.assertEqual((wrong, helper["read_json"](path)), ([], {"n": 400}))
+        # A refusal that lasts is told, on Windows after about two seconds.
+        retry = self.tool["shared"]("platform-support")["retry_refused"]
+        for system, seconds in (("posix", 0), ("nt", 2)):
+            refused, slept = mock.Mock(side_effect=PermissionError(13, "Permission denied")), []
+            clock = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
+            with self.subTest(system), mock.patch.dict(retry.__globals__, os=SimpleNamespace(name=system), time=clock):
+                with self.assertRaises(PermissionError):
+                    retry(refused)
+                self.assertEqual((refused.call_count, round(sum(slept), 1), set(slept) - {0.005}), (len(slept) + 1, seconds, set()))
+
+    def test_what_cannot_be_read_holds_up_nobody_else(self):
+        self.script(c=[{"hang": True}])
+        self.plan(*TWO)
+        self.reaches("whole", "finished")
+        unread = [*self.common.glob("devlyn-completion/*/receipt.json"), self.common / "devlyn-goals/entries/other.json"]
+        self.assertEqual(len(unread), 4)
+        self.tool["save"](unread[-1], {"engine": "codex", "pid": None, "birth": None, "checkout": "/x", "at": "/x", "session": "pane-x", "since": self.tool["now"]()})
+        self.plan(part("c"), part("d"), part("end", "c", "d"), id="h")
+        self.at("c", 1)
+        for path in unread:
+            path.chmod(0)  # On Windows it can still be read.
+        self.assertIn("c: run ended", self.lead("tell", "h/c", "--stop"))
+
+    def test_an_expired_entry_somebody_reads_is_left_to_the_next_begin(self):
+        old, unlink, tried = self.common / "devlyn-goals/entries/old.json", Path.unlink, []
+        who = {"engine": "codex", "pid": None, "birth": None, "checkout": str(self.repo), "at": str(self.repo), "session": "pane-x"}
+        self.tool["save"](old, {**who, "session": "pane-y", "since": "2020-01-01T00:00:00+00:00"})
+
+        def refused(path, **more):
+            if path != old:
+                return unlink(path, **more)
+            tried.append(path)
+            raise PermissionError(13, "Permission denied")
+        enter, spot = self.tool["enter"], self.tool["Spot"](self.repo, self.common, self.common)
+        with mock.patch.object(Path, "unlink", refused):
+            others, _ = enter(spot, who)
+        self.assertEqual((len(others), len(tried), old.exists()), (1, 1, True))  # The other one is the lead.
+        enter(spot, who)
+        self.assertFalse(old.exists())
+
     def test_what_became_of_words_can_be_read_as_data(self):
         self.script(a=[{"hang": True}, {"hang": True}], b=[{"hang": True}] * 2)
         self.plan(*TWO)
@@ -1283,7 +1348,9 @@ class Words(GoalFixture):
         self.reaches("whole", "finished")
         self.until(lambda: self.goal().state == "done", "done")
         self.lead.close()
-        self.assertIn("is over: give yours another id", self.plan(part("x"), part("y"), part("z", "x", "y"), by=Session(self, "codex"), words=["something else"], code=1))
+        second = Session(self, "codex")
+        second("begin", "--engine", "codex")
+        self.assertIn("is over: give yours another id", self.plan(part("x"), part("y"), part("z", "x", "y"), by=second, words=["something else"], code=1))
         self.assertEqual(self.goal().plan["words"][-1]["text"], "do all of it")
 
     def test_json_is_what_the_app_reads(self):
